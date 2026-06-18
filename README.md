@@ -46,7 +46,7 @@ Once the package is public, switch from the upstream image to this one with a
 single command:
 
 ```bash
-pkexec bootc switch --enforce-container-sigpolicy=false \
+sudo bootc switch --enforce-container-sigpolicy=false \
   ghcr.io/napanto/bluefin-dx-custom:lts-hwe
 ```
 
@@ -77,10 +77,10 @@ No further action is needed once you've switched.
 ## Rollback
 
 ```bash
-pkexec bootc switch --enforce-container-sigpolicy=false \
+sudo bootc switch --enforce-container-sigpolicy=false \
   ghcr.io/napanto/bluefin-dx-custom:lts-hwe.YYYYMMDD   # pin a known-good date tag
 # or simply:
-pkexec bootc rollback                                  # previous deployment
+sudo bootc rollback                                  # previous deployment
 ```
 
 ---
@@ -156,11 +156,11 @@ If you'd rather keep the package private, the host needs a GHCR pull token:
 
 ```bash
 # Create a classic PAT with read:packages, then on the host:
-pkexec install -d -m700 /etc/ostree
+sudo install -d -m700 /etc/ostree
 printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' \
   "$(printf 'napanto:ghp_XXXX' | base64 -w0)" \
-  | pkexec tee /etc/ostree/auth.json >/dev/null
-pkexec chmod 600 /etc/ostree/auth.json
+  | sudo tee /etc/ostree/auth.json >/dev/null
+sudo chmod 600 /etc/ostree/auth.json
 ```
 
 `bootc` reads `/etc/ostree/auth.json` for pulls. (Public package is simpler.)
