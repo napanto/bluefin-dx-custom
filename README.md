@@ -24,8 +24,26 @@ Final image ref: **`ghcr.io/napanto/bluefin-dx-custom:lts-hwe`**
 
 ## One-time switch (run on the host)
 
-The host pulls without registry auth because the GHCR **package is public**.
-Switch from the upstream image to this one with a single command:
+### Step 0 (one-time): make the GHCR package public
+
+So the host can `bootc`-pull with **no registry auth**, set the package public
+once (the CLI token used to set this up lacks `write:packages`, so do it in the
+web UI — it takes ~10 seconds and the repo stays private):
+
+> **github.com → your profile → Packages → `bluefin-dx-custom` → Package
+> settings → Danger Zone → Change visibility → Public.**
+
+(Alternatively, with a PAT that has `write:packages`:
+`gh api -X PATCH user/packages/container/bluefin-dx-custom/visibility -f visibility=public`.)
+
+If you'd rather not make the package public, use the **fully-private
+alternative** at the bottom of this README (host pull token in
+`/etc/ostree/auth.json`).
+
+### Step 1: switch the host
+
+Once the package is public, switch from the upstream image to this one with a
+single command:
 
 ```bash
 pkexec bootc switch --enforce-container-sigpolicy=false \
