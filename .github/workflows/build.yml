@@ -1,0 +1,107 @@
+---
+name: Build custom Bluefin DX image
+
+# Triggers:
+#   * schedule  -> daily rebuild so we pick up new upstream lts-hwe images
+#                  (kernel bump => the fc43 bug-fix re-derives KVER each run)
+#   * push      -> rebuild when you change the Containerfile / workflow
+#   * workflow_dispatch -> manual "Run workflow" button
+#   * pull_request -> build-only smoke test (does NOT push)
+on:
+  schedule:
+    - cron: "30 6 * * *" # 06:30 UTC daily (a bit after upstream usually publishes)
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - "**/*.md"
+      - "LICENSE"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: bluefin-dx-custom
+  IMAGE_TAG: lts-hwe # mirrors upstream ghcr.io/ublue-os/bluefin-dx:lts-hwe
+  IMAGE_REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and push image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write # required to push to GHCR
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Free up disk on the runner -- bootc base images are large.
+      - name: Maximize build space
+        uses: ublue-os/remove-unwanted-software@v9
+
+      - name: Lowercase image ref
+        id: refs
+        run: |
+          echo "registry=${IMAGE_REGISTRY,,}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE_NAME,,}"       >> "$GITHUB_OUTPUT"
+
+      # Build with podman/buildah. Tag with both the stable tag and a
+      # date-stamped tag so you can roll back to a known-good build.
+      - name: Build image
+        id: build
+        run: |
+          set -euxo pipefail
+          DATE_TAG="${IMAGE_TAG}.$(date +%Y%m%d)"
+          podman build \
+            --pull=always \
+            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+            -t "${IMAGE_NAME}:${DATE_TAG}" \
+            -f Containerfile .
+          echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
+
+      # Sanity-check the freshly built image: perf must match the kernel.
+      - name: Verify kernel/perf alignment
+        run: |
+          set -euxo pipefail
+          podman run --rm "${IMAGE_NAME}:${IMAGE_TAG}" bash -c '
+            set -e
+            KVER=$(rpm -q --qf "%{VERSION}-%{RELEASE}" kernel-core)
+            for p in perf python3-perf kernel-tools kernel-tools-libs libperf; do
+              v=$(rpm -q --qf "%{VERSION}-%{RELEASE}" "$p")
+              [ "$v" = "$KVER" ] || { echo "MISMATCH: $p=$v kernel=$KVER"; exit 1; }
+            done
+            perf --version | grep -q "$KVER"
+            echo "Verified perf/kernel-tools == kernel $KVER"
+          '
+
+      # --- Push (skipped on pull_request and on non-default branches) --------
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: redhat-actions/podman-login@v1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push to GHCR
+        if: github.event_name != 'pull_request'
+        id: push
+        uses: redhat-actions/push-to-registry@v2
+        with:
+          image: ${{ steps.refs.outputs.image }}
+          tags: ${{ env.IMAGE_TAG }} ${{ steps.build.outputs.date_tag }}
+          registry: ${{ steps.refs.outputs.registry }}
+
+      - name: Image published
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "Pushed ${{ steps.refs.outputs.registry }}/${{ steps.refs.outputs.image }}:${IMAGE_TAG}"
+          echo "Digest: ${{ steps.push.outputs.digest }}"
