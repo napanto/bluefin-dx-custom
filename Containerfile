@@ -59,6 +59,13 @@ RUN --mount=type=cache,target=/var/cache/dnf \
         trace-cmd \
         numactl \
         \
+        `# --- native GUI apps that work poorly as flatpaks ---` \
+        wireshark            `# Qt GUI + tshark/dumpcap; needs host raw-capture privs` \
+        \
+        `# gparted is NOT packaged for el10/EPEL10; using base gnome-disk-utility` \
+        `# (Disks) for partitioning. kde-partitionmanager is the native GParted-` \
+        `# equivalent in el10 appstream if a full editor is ever wanted.` \
+        \
         `# libseccomp: likely already in base; uncomment if needed (Steam)` \
         `# libseccomp` \
     && \
