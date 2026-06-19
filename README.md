@@ -2,7 +2,7 @@
 
 A personal [bootc](https://bootc-dev.github.io/bootc/) image built on top of
 **`ghcr.io/ublue-os/bluefin-dx:lts-hwe`** (Universal Blue Bluefin DX, LTS HWE
-variant). It does two things:
+variant). It does three things:
 
 1. **Layers a fixed set of packages** (smartcard driver, U2F PAM, wheel tools,
    a profiling suite) — see the `### PACKAGES` block in the
@@ -12,6 +12,9 @@ variant). It does two things:
    kernel-version-coupled tools (`perf`, `kernel-tools`, …) at the el10
    `6.12.0-228` baseline. This image swaps them for the **exact `fc43` builds
    that match the installed kernel** — see the `### BUG FIX` block.
+3. **Ships the `hid-tmff2` Thrustmaster T300RS force-feedback kmod** (built from
+   source against the in-image `kernel-devel` on every rebuild) plus its udev
+   rules — see the `### KERNEL MODULE: hid-tmff2` block.
 
 The image is rebuilt **daily** by GitHub Actions (and on every push), so it
 keeps tracking upstream. Because the kernel version is re-derived at build time,
@@ -94,6 +97,11 @@ sudo bootc rollback                                  # previous deployment
 - **Bug-fix:** the `### BUG FIX` step is self-contained. Comment out the whole
   `RUN` to disable it. It **fails the build loudly** if the exact `fc43` RPMs
   cannot be fetched, rather than silently shipping a mismatched `perf`.
+- **Thrustmaster kmod:** the `### KERNEL MODULE: hid-tmff2` step is
+  self-contained (two `COPY`s + one `RUN`). Comment it out to drop the FFB
+  driver. It builds the module from source against the in-image `kernel-devel`
+  and **fails the build loudly** if `vermagic` doesn't match the kernel. See the
+  dedicated section below.
 
 Test locally before pushing:
 
@@ -139,6 +147,50 @@ from the **kernel** SRPM, so their exact NEVRA must equal the kernel's
   are decoupled SRPMs and el10 currently ships **newer** builds than `fc43`.
   Replacing them would be a downgrade. There are commented hooks in the
   `Containerfile` if you ever want the `fc43` ones.
+
+---
+
+## Thrustmaster T300RS force feedback (`hid-tmff2`)
+
+The image ships the out-of-tree [`hid-tmff2`](https://github.com/Kimplul/hid-tmff2)
+force-feedback driver for the Thrustmaster T300RS (and siblings), replacing a
+previous host-side hack that self-compiled the module into `/var` and `insmod`'d
+it with a `chcon` dance. See the `### KERNEL MODULE: hid-tmff2` block in the
+`Containerfile`.
+
+**How it's built.** On every rebuild the `Containerfile`:
+
+1. Derives `KVER` from `kernel-core` (never hardcoded).
+2. `git clone --recurse-submodules`s the upstream repo and runs
+   `make -C . KDIR="/usr/src/kernels/$KVER"` against the in-image
+   `kernel-devel` (the only build deps added are `git-core` and
+   `elfutils-libelf-devel`; `gcc`/`make` are already in the base).
+3. Verifies the product `hid-tmff-new.ko`'s **`vermagic` matches `$KVER`** and
+   that it carries the `044f:b66e` alias — failing the build loudly otherwise.
+4. Installs **only** that one module to
+   `/usr/lib/modules/$KVER/extra/hid-tmff2/hid-tmff-new.ko`, runs `depmod`, and
+   drops `/usr/lib/modules-load.d/hid-tmff2.conf` (one line, `hid-tmff-new`) so
+   it autoloads at boot with the correct SELinux context.
+
+> **Built from source, not via `akmods`:** the el10 base lacks the
+> `akmods`/`kmodtool`/`rpmbuild` toolchain, and a prebuilt kmod would need an
+> exact `vermagic` match to the grafted `fc43` HWE kernel. Compiling in-image
+> against `/usr/src/kernels/$KVER` guarantees the match on every rebuild.
+
+**Driver architecture.** The in-tree `hid_thrustmaster` driver is **kept** (it
+performs the `044f:b65d → b66e` game-mode init handshake); we only **add**
+`hid-tmff-new` to drive FFB on the resulting `b66e` device. Nothing is
+blacklisted, and the `hid-tminit` submodule is deliberately **not** built or
+installed (loading it would race the in-tree driver). `lsmod` shows the loaded
+module as `hid_tmff_new`; it registers a HID driver named `tmff2`.
+
+**udev rules** ship in `/usr/lib/udev/rules.d/` (image-owned, **not** `/etc`):
+
+| Rule | Purpose | Source |
+| --- | --- | --- |
+| `99-thrustmaster.rules` | Removes the wheel deadzone via `evdev-joystick`/`jscal` (needs `linuxconsoletools`, layered in `### PACKAGES`). | copied from the upstream clone at build time |
+| `99-thrustmaster-wheel-perms.rules` | Oversteer's official perms rule — `chmod 666`s the `tmff2` sysfs tuning attrs (`range`, `gain`, `spring_level`, …) so the Oversteer flatpak can write wheel settings (matches `DRIVER=="tmff2"`). | `files/udev/`, fetched from [`berarma/oversteer`](https://github.com/berarma/oversteer) |
+| `99-thrustmaster-uaccess.rules` | Grants the logged-in user `uaccess` to the T300RS `hidraw` node so Proton / Steam Input and FFB tools can talk to the wheel. | `files/udev/` |
 
 ---
 

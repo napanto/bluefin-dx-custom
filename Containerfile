@@ -172,6 +172,78 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     dnf clean all
 
 # ============================================================================
+# ### KERNEL MODULE: hid-tmff2 (Thrustmaster T300RS force feedback)
+# ============================================================================
+# Adds the out-of-tree hid-tmff2 FFB driver (product: hid-tmff-new.ko, registers
+# a HID driver named "tmff2"; lsmod shows hid_tmff_new) so the T300RS gets force
+# feedback. This replaces a host-side hack that self-compiled the module into
+# /var and insmod'd it with a chcon dance -- shipping it in the image lets it
+# autoload cleanly with the right SELinux context.
+#
+# Architecture: we KEEP the in-tree hid_thrustmaster driver (it performs the
+# 044f:b65d -> b66e game-mode init handshake) and only ADD hid-tmff-new to drive
+# FFB on the resulting b66e game-mode device. We do NOT blacklist anything, and
+# we deliberately do NOT build/install the hid-tminit submodule (loading it would
+# race the in-tree driver).
+#
+# Built from source against the in-image kernel-devel, NOT via akmods: the el10
+# base lacks the akmods/kmodtool/rpmbuild toolchain, and a prebuilt kmod would
+# need an exact vermagic match to the grafted fc43 HWE kernel. Compiling here
+# against /usr/src/kernels/$KVER guarantees the vermagic matches every rebuild.
+#
+# The udev rules below ship in /usr/lib/udev/rules.d (image-owned, NOT /etc):
+#   * 99-thrustmaster.rules            -- deadzone/jscal (from the clone; needs
+#                                         linuxconsoletools, layered in PACKAGES)
+#   * 99-thrustmaster-wheel-perms.rules-- Oversteer perms (chmod 666 the tmff2
+#                                         sysfs tuning attrs; from files/udev)
+#   * 99-thrustmaster-uaccess.rules    -- hidraw uaccess for Proton/Steam Input
+#                                         (from files/udev)
+COPY files/udev/99-thrustmaster-wheel-perms.rules /usr/lib/udev/rules.d/99-thrustmaster-wheel-perms.rules
+COPY files/udev/99-thrustmaster-uaccess.rules     /usr/lib/udev/rules.d/99-thrustmaster-uaccess.rules
+RUN --mount=type=cache,target=/var/cache/dnf \
+    set -euxo pipefail && \
+    KVER="$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}' kernel-core)" && \
+    echo "Building hid-tmff2 against kernel ${KVER}" && \
+    test -d "/usr/src/kernels/${KVER}" \
+        || { echo "FATAL: kernel-devel tree /usr/src/kernels/${KVER} missing"; exit 1; } && \
+    # Build deps (gcc/make are already in the base). git-core to clone,
+    # elfutils-libelf-devel for the module build. No weak deps.
+    dnf -y install --setopt=install_weak_deps=False git-core elfutils-libelf-devel && \
+    \
+    WORK="$(mktemp -d)" && cd "${WORK}" && \
+    git clone --recurse-submodules --depth 1 \
+        https://github.com/Kimplul/hid-tmff2.git && \
+    cd hid-tmff2 && \
+    # Build ONLY the FFB driver (hid-tmff-new.ko); do NOT touch the hid-tminit
+    # submodule modules.
+    make -C . KDIR="/usr/src/kernels/${KVER}" && \
+    test -f hid-tmff-new.ko \
+        || { echo "FATAL: hid-tmff-new.ko did not build"; exit 1; } && \
+    \
+    # Verify the module's vermagic matches the kernel before installing.
+    VM="$(modinfo -F vermagic ./hid-tmff-new.ko | awk '{print $1}')" && \
+    test "${VM}" = "${KVER}" \
+        || { echo "FATAL: hid-tmff-new.ko vermagic ${VM} != kernel ${KVER}"; exit 1; } && \
+    modinfo ./hid-tmff-new.ko | grep -qi 'B66E' \
+        || { echo "FATAL: hid-tmff-new.ko missing the 044f:b66e alias"; exit 1; } && \
+    \
+    # Install ONLY hid-tmff-new.ko into the kernel's extra/ tree, run depmod so
+    # it resolves, and add a modules-load.d drop-in so it loads at boot and is
+    # ready to claim the b66e game-mode device.
+    install -D -m0644 ./hid-tmff-new.ko \
+        "/usr/lib/modules/${KVER}/extra/hid-tmff2/hid-tmff-new.ko" && \
+    depmod "${KVER}" && \
+    printf '%s\n' 'hid-tmff-new' > /usr/lib/modules-load.d/hid-tmff2.conf && \
+    \
+    # Ship the deadzone/jscal rule straight from the clone.
+    install -D -m0644 ./udev/99-thrustmaster.rules \
+        /usr/lib/udev/rules.d/99-thrustmaster.rules && \
+    \
+    echo "hid-tmff2 OK: installed hid-tmff-new.ko (vermagic ${VM}) + 3 udev rules" && \
+    cd / && rm -rf "${WORK}" && \
+    dnf clean all
+
+# ============================================================================
 # ### FINALIZE
 # ============================================================================
 # Tidy up build-time logs so they don't ship in the image (quiets the

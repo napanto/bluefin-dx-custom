@@ -1,0 +1,6 @@
+# Give the local logged-in user access to the T300RS hidraw node so Proton /
+# Steam Input and FFB tools can talk to the wheel (per ublue-os/bazzite#901).
+KERNEL=="hidraw*", ATTRS{idVendor}=="044f", ATTRS{idProduct}=="b66e", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="044f", ATTRS{idProduct}=="b66d", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="044f", ATTRS{idProduct}=="b66f", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="044f", ATTRS{idProduct}=="b65d", MODE="0660", TAG+="uaccess"
