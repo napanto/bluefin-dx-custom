@@ -11,11 +11,11 @@ handled.
 
 | Tag | Base | Kernel | Kernel-coupled userspace | ZFS |
 | --- | --- | --- | --- | --- |
-| **`:lts`** | `ublue-os/bluefin-dx:lts` | stock **el10** kernel (unchanged) | el10 — already matches, **no swap** | **kept** (base `kmod-zfs`) |
-| **`:lts-rt`** | `ublue-os/bluefin-dx:lts` | CentOS Stream 10 **`kernel-rt`** (el10) | el10 — still matches, **no swap** | **rebuilt** from source (RT-gated) |
-| **`:lts-hwe`** | `ublue-os/bluefin-dx:lts-hwe` | **latest stable Fedora** kernel (currently **fc44 / 7.0.x**) | swapped to the same **`fc<latest>`** NEVRA | **rebuilt** from source |
-| **`:lts-vanilla`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel` (`*.vanilla.fc<latest>`) | realigned to the **vanilla** NEVRA | **rebuilt** if a supporting OpenZFS ref exists |
-| **`:lts-vanilla-rt`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel-rt` | realigned to the **vanilla** NEVRA | **rebuilt** if supported (RT-gated) |
+| **`:lts`** | `ublue-os/bluefin-dx:lts` | stock **el10** kernel (unchanged) | el10 — already matches, **no swap** | **kept** (base `kmod-zfs` 2.3.7) |
+| **`:lts-rt`** | `ublue-os/bluefin-dx:lts` | CentOS Stream 10 **`kernel-rt`** (el10) | el10 — still matches, **no swap** | **rebuilt** from source (OpenZFS 2.4.3) |
+| **`:lts-hwe`** | `ublue-os/bluefin-dx:lts-hwe` | **latest stable Fedora** kernel (currently **fc44 / 7.0.x**) | swapped to the same **`fc<latest>`** NEVRA | **rebuilt** from source (OpenZFS 2.4.3) |
+| **`:lts-vanilla`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel` (`*.vanilla.fc<latest>`) | realigned to the **vanilla** NEVRA | **gated** — no OpenZFS supports `7.1.1` yet |
+| **`:lts-vanilla-rt`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel-rt` | realigned to the **vanilla** NEVRA | **gated** — same `7.1.1` gap |
 
 All five share the **same additions** (see *What every variant adds* below); the
 kernel is the only axis of difference.
@@ -110,16 +110,20 @@ sudo bootc rollback                                                   # previous
   `modprobe zfs` resolves, and installs it. The OpenZFS release is **chosen
   dynamically** per kernel: the latest **stable** OpenZFS if its `META`
   `Linux-Maximum` covers the kernel, otherwise OpenZFS **`master`**.
-  - `:lts` keeps the base `kmod-zfs` (its kernel is untouched).
-  - `:lts-hwe` (latest-Fedora `7.0.x`) gets a source-built OpenZFS — stable
-    OpenZFS supports `7.0`.
-  - `:lts-rt` / `:lts-vanilla` / `:lts-vanilla-rt` get a source-built OpenZFS
-    **if** a supporting release exists. These are **feasibility-gated**: if the
-    kernel is newer than even OpenZFS `master`'s `Linux-Maximum`, or a
-    **PREEMPT_RT** kernel trips OpenZFS's GPL-only-symbol wall at `modpost`, ZFS
-    is left **absent for that one variant** (the build stays green) rather than
-    faked. The initramfs is always regenerated with **LVM/storage** support, so
-    these tags boot fine regardless (root is LVM).
+  - `:lts` keeps the base `kmod-zfs` `2.3.7` (its kernel is untouched).
+  - `:lts-hwe` (latest-Fedora `7.0.x`) gets a source-built **OpenZFS 2.4.3** —
+    stable OpenZFS supports `7.0`.
+  - `:lts-rt` (el10-rt `6.12`+rt) **also** gets a source-built **OpenZFS 2.4.3** —
+    PREEMPT_RT does *not* trip the GPL-only-symbol wall for this kernel (verified:
+    `modpost` succeeds, `modprobe zfs` resolves).
+  - `:lts-vanilla` / `:lts-vanilla-rt` (mainline `7.1.1`) are currently **gated /
+    ZFS-absent**: even OpenZFS `master` (`Linux-Maximum 7.1`) fails `./configure`
+    on the `7.1.1` block-device API (`bops->check_events()`). This is the honest
+    feasibility gate — the build stays green and ships without ZFS rather than
+    faking it, and auto-recovers when OpenZFS supports `7.1` or the COPR's kernel
+    moves to a supported line.
+  - The initramfs is always regenerated with **LVM/storage** support, so every
+    swapped-kernel tag boots fine regardless of ZFS (root is LVM).
 - **`:lts-vanilla` / `:lts-vanilla-rt` float.** They track the **latest** build
   in the `@kernel-vanilla/stable` COPR, which auto-prunes to a single build —
   there is no pinned version. A nightly rebuild may jump kernel versions. The
@@ -307,15 +311,21 @@ source** against the variant's final kernel — the same approach as `hid-tmff2`
 5. **Verifies** the `zfs.ko` `vermagic` == the kernel and that `modprobe zfs`
    would resolve — failing loudly (or feasibility-gating).
 
-**Per-variant outcome** (kernel versions as of writing):
+**Per-variant outcome** (kernel + OpenZFS versions as of writing — re-derived each
+build):
 
 | Tag | Kernel | ZFS |
 | --- | --- | --- |
-| `:lts` | el10 `6.12.x` | **base `kmod-zfs`** (kept; kernel untouched) |
-| `:lts-hwe` | fc44 `7.0.12` | **built**, OpenZFS `zfs-2.4.3` (stable, max `7.0`) |
-| `:lts-rt` | el10-rt `6.12.x` | **built** if PREEMPT_RT doesn't trip the GPL-symbol wall (gated) |
-| `:lts-vanilla` | mainline `7.1.x` | **built** from OpenZFS `master` (max `7.1`); gated |
-| `:lts-vanilla-rt` | mainline-rt `7.1.x` | OpenZFS `master` **+** PREEMPT_RT (highest risk; gated) |
+| `:lts` | el10 `6.12.x` | **kept** — base `kmod-zfs` `2.3.7` (kernel untouched) |
+| `:lts-hwe` | fc44 `7.0.12` | **built** — OpenZFS `zfs-2.4.3` (stable, max `7.0`) |
+| `:lts-rt` | el10-rt `6.12.x`+rt | **built** — OpenZFS `zfs-2.4.3`; PREEMPT_RT does **not** trip the GPL-symbol wall for this kernel |
+| `:lts-vanilla` | mainline `7.1.1` | **skipped (gated)** — even OpenZFS `master` fails `configure` on the `7.1.1` block-device API (`bops->check_events()`); auto-recovers when OpenZFS catches up |
+| `:lts-vanilla-rt` | mainline-rt `7.1.1` | **skipped (gated)** — same `7.1.1` API gap as `:lts-vanilla` |
+
+> The vanilla `7.1.1` ZFS gap is **honest, not a failure**: the kernel is newer
+> than what any current OpenZFS (stable or master) actually compiles against. The
+> variant ships green without ZFS and will pick it up automatically once OpenZFS
+> adds `7.1` support or the COPR's kernel lands on a supported line.
 
 **Feasibility gate.** For the variants where ZFS is not guaranteed (`rt`,
 `vanilla*`), the workflow sets `ZFS_REQUIRE=0`, so if the build genuinely can't
