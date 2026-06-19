@@ -36,8 +36,8 @@ web UI — it takes ~10 seconds and the repo stays private):
 > **github.com → your profile → Packages → `bluefin-dx-custom` → Package
 > settings → Danger Zone → Change visibility → Public.**
 
-(Alternatively, with a PAT that has `write:packages`:
-`gh api -X PATCH user/packages/container/bluefin-dx-custom/visibility -f visibility=public`.)
+(Note: GitHub has **no REST API** to change package visibility — `gh api … /visibility`
+returns 404 even with a `write:packages` token. The web UI is the only way.)
 
 If you'd rather not make the package public, use the **fully-private
 alternative** at the bottom of this README (host pull token in
@@ -49,13 +49,15 @@ Once the package is public, switch from the upstream image to this one with a
 single command:
 
 ```bash
-sudo bootc switch --enforce-container-sigpolicy=false \
-  ghcr.io/napanto/bluefin-dx-custom:lts-hwe
+sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts-hwe
 ```
 
-> `--enforce-container-sigpolicy=false` performs an **unverified** pull
-> (`ostree-unverified-registry`), matching how the host currently tracks
-> upstream. The image is unsigned by default (see *Signing* below). Reboot
+> This is an **unverified** pull (`ostree-unverified-registry`) by default,
+> matching how the host already tracks upstream. On bootc ≥1.15 the old
+> `--target-no-signature-verification` is a no-op and `--enforce-container-sigpolicy`
+> is its inverse — a bare boolean that *enables* signature enforcement. So do
+> **not** pass `--enforce-container-sigpolicy=false` (it errors: "unexpected
+> value 'false'"). The image is unsigned by default (see *Signing* below). Reboot
 > after the switch completes.
 
 To confirm the new origin after reboot:
@@ -77,11 +79,15 @@ After the switch, your existing `bootc`/`uupd` auto-update simply pulls the
 
 No further action is needed once you've switched.
 
+To **manually** pull the latest build immediately (e.g. right after a push, without
+waiting for the nightly), use `sudo bootc upgrade` — **not** `bootc switch`, which
+only changes the image *ref* and is a no-op ("Image specification is unchanged")
+when the ref hasn't changed, so it won't fetch a newer digest.
+
 ## Rollback
 
 ```bash
-sudo bootc switch --enforce-container-sigpolicy=false \
-  ghcr.io/napanto/bluefin-dx-custom:lts-hwe.YYYYMMDD   # pin a known-good date tag
+sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts-hwe.YYYYMMDD   # pin a known-good date tag
 # or simply:
 sudo bootc rollback                                  # previous deployment
 ```
