@@ -51,13 +51,16 @@ RUN --mount=type=cache,target=/var/cache/dnf \
         pam-u2f              `# Yubikey / U2F PAM module` \
         linuxconsoletools    `# Thrustmaster T300 wheel udev rules/tools` \
         \
-        `# --- profiling suite (perf handled in BUG FIX, NOT here) ---` \
+        `# --- profiling / observability suite (perf handled in BUG FIX, NOT here) ---` \
         sysprof \
         bpftrace \
         bcc \
         bcc-tools \
         trace-cmd \
         numactl \
+        sysstat              `# sar / iostat / mpstat / pidstat` \
+        iproute              `# ip / ss / tc -- Fedora name for "iproute2"; already in base, explicit` \
+        util-linux           `# lscpu / lsblk / dmesg / ...; already in base, explicit` \
         \
         `# --- native GUI apps that work poorly as flatpaks ---` \
         wireshark            `# Qt GUI + tshark/dumpcap; needs host raw-capture privs` \
@@ -251,6 +254,36 @@ RUN --mount=type=cache,target=/var/cache/dnf \
 # grants the local user uaccess so cie-usbreset can recover it without root.
 # Pairs with pcsc-lite-acsccid layered in PACKAGES.
 COPY files/udev/99-cie-acr122u.rules /usr/lib/udev/rules.d/99-cie-acr122u.rules
+
+# ============================================================================
+# ### EXTRA TOOLS (Fedora-only): nicstat, tiptop
+# ============================================================================
+# nicstat and tiptop are NOT packaged for el10/EPEL10, but exist in Fedora 43
+# (nicstat-1.95, tiptop-2.3.2) with el10-satisfiable runtime deps (glibc,
+# libncurses.so.6, libpfm). Download the fc43 RPMs and install them, resolving
+# deps from the el10 base (the fc43 repo stays disabled during install, so no
+# fc43 dep cascade). Fails loudly if a dep can't be satisfied.
+# NOTE: like the BUG FIX, this depends on Fedora keeping these builds available.
+RUN --mount=type=cache,target=/var/cache/dnf \
+    set -euxo pipefail && \
+    ARCH="$(rpm -E '%{_arch}')" && \
+    FED="https://dl.fedoraproject.org/pub/fedora/linux" && \
+    printf '%s\n' \
+      '[f43extra]' 'name=f43extra' "baseurl=${FED}/releases/43/Everything/${ARCH}/os/" 'enabled=0' 'gpgcheck=0' \
+      '[f43extra-updates]' 'name=f43extra-updates' "baseurl=${FED}/updates/43/Everything/${ARCH}/" 'enabled=0' 'gpgcheck=0' \
+      > /etc/yum.repos.d/_f43extra.repo && \
+    WORK="$(mktemp -d)" && cd "${WORK}" && \
+    dnf download -y --nogpgcheck --arch="${ARCH},noarch" \
+        --disablerepo='*' --enablerepo='f43extra*' nicstat tiptop \
+        || { echo "FATAL: cannot download nicstat/tiptop from Fedora 43"; exit 1; } && \
+    # Install the fc43 binaries; deps resolve from the el10 base (f43extra stays
+    # disabled), so there is no fc43 cascade.
+    dnf -y install --setopt=install_weak_deps=False ./nicstat-*.rpm ./tiptop-*.rpm && \
+    command -v nicstat >/dev/null && command -v tiptop >/dev/null \
+        || { echo "FATAL: nicstat/tiptop not on PATH after install"; exit 1; } && \
+    rm -f /etc/yum.repos.d/_f43extra.repo && \
+    cd / && rm -rf "${WORK}" && \
+    dnf clean all
 
 # ============================================================================
 # ### FINALIZE
