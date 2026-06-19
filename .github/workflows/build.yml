@@ -109,8 +109,13 @@ jobs:
             KVER=$(ls -d /usr/lib/modules/*/extra/hid-tmff2 2>/dev/null \
                    | head -1 | sed -E "s#/usr/lib/modules/([^/]+)/.*#\1#")
             [ -n "$KVER" ] || { echo "no hid-tmff2 module dir found"; exit 1; }
-            KVR=$(rpm -q --qf "%{VERSION}-%{RELEASE}" kernel-core 2>/dev/null \
-                  || rpm -q --qf "%{VERSION}-%{RELEASE}" kernel-rt-core)
+            # KVR = rpm VERSION-RELEASE of whichever kernel pkg is installed
+            # (kernel-core for stock/hwe/vanilla; kernel-rt-core for the rt flavors).
+            if rpm -q kernel-core >/dev/null 2>&1; then
+              KVR=$(rpm -q --qf "%{VERSION}-%{RELEASE}" kernel-core)
+            else
+              KVR=$(rpm -q --qf "%{VERSION}-%{RELEASE}" kernel-rt-core)
+            fi
             echo "kernel uname: ${KVER}  (rpm V-R: ${KVR})"
             # perf must at least run.
             perf --version
