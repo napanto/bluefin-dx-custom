@@ -10,6 +10,118 @@
 # Print the machine arch as rpm understands it (x86_64, aarch64, ...).
 arch() { rpm -E '%{_arch}'; }
 
+# --- version derivation (NEVER hardcode a release number) --------------------
+
+# Print the el / RHEL major version of the BASE image (e.g. 10 for el10).
+# Derived from `rpm -E %rhel`, cross-checked against /etc/os-release. This is the
+# authoritative "what CentOS/RHEL line is the base" signal -- we ALWAYS follow the
+# base (we don't upgrade CentOS before bluefin does), so every place that used to
+# hardcode "el10" / "10-stream" must call this instead. FATALs if it can't resolve
+# to a bare integer rather than silently mis-building.
+el_version() {
+    local v os
+    v="$(rpm -E '%rhel' 2>/dev/null)"
+    # rpm -E %rhel returns the literal "%rhel" when the macro is undefined.
+    if ! printf '%s' "${v}" | grep -qE '^[0-9]+$'; then
+        # Fall back to VERSION_ID from os-release (centos/rhel set this to the major).
+        os="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_ID%%.*}")"
+        v="${os}"
+    fi
+    printf '%s' "${v}" | grep -qE '^[0-9]+$' \
+        || { echo "FATAL: cannot derive el/RHEL version (rpm -E %rhel='$(rpm -E '%rhel' 2>/dev/null)', VERSION_ID unusable)" >&2; return 1; }
+    printf '%s' "${v}"
+}
+
+# Print the CentOS-Stream "<N>-stream" composes token derived from el_version()
+# (e.g. 10-stream). Used for the CentOS Stream RT repo URLs so they follow the
+# base's el version automatically (el10 -> 10-stream, el11 -> 11-stream).
+centos_stream_token() {
+    local el
+    el="$(el_version)" || return 1
+    printf '%s-stream' "${el}"
+}
+
+# Print the LATEST STABLE (GA) Fedora release NUMBER, detected dynamically.
+# We must never hardcode 43/44/... and never preempt a release that is only in
+# Beta -- so we use signals that flip ONLY at GA:
+#   1) https://fedoraproject.org/releases.json  -- lists shipped GA images; the
+#      max integer "version" is the latest GA (Rawhide/Beta never appear here).
+#   2) fallback: the Apache autoindex of .../releases/<N>/  -- a numbered dir is
+#      created only at GA (Beta lives under releases/test/), so max numeric dir = GA.
+# We then CROSS-CHECK that Koji actually carries an fc<N> `kernel` build (so we
+# never target a release whose packages aren't published yet). FATAL otherwise.
+#
+# Cached in _LATEST_FEDORA for the life of the process (the network probes are slow).
+_LATEST_FEDORA=""
+latest_fedora() {
+    if [ -n "${_LATEST_FEDORA}" ]; then printf '%s' "${_LATEST_FEDORA}"; return 0; fi
+    local n="" cand
+
+    # Signal 1: releases.json (GA-only image manifest).
+    n="$(curl -fsSL --retry 3 'https://fedoraproject.org/releases.json' 2>/dev/null \
+         | grep -oE '"version"[[:space:]]*:[[:space:]]*"[0-9]+"' \
+         | grep -oE '[0-9]+' | sort -n | tail -1)"
+
+    # Signal 2 (fallback): highest numeric dir under releases/ (GA-only).
+    if ! printf '%s' "${n}" | grep -qE '^[0-9]+$'; then
+        n="$(curl -fsSL --retry 3 'https://dl.fedoraproject.org/pub/fedora/linux/releases/' 2>/dev/null \
+             | grep -oE 'href="[0-9]+/"' | grep -oE '[0-9]+' | sort -n | tail -1)"
+    fi
+
+    printf '%s' "${n}" | grep -qE '^[0-9]+$' \
+        || { echo "FATAL: cannot detect latest stable Fedora release (releases.json + releases/ both failed)" >&2; return 1; }
+
+    # Cross-check Koji actually has an fc<n> kernel build before we commit to it.
+    # If not (e.g. the GA signal fired a hair before kernel sync), step DOWN to the
+    # highest release that does -- never preempt, never target an empty release.
+    cand="${n}"
+    while [ "${cand}" -ge 40 ]; do
+        if koji_has_fedora_kernel "${cand}"; then
+            _LATEST_FEDORA="${cand}"; printf '%s' "${cand}"; return 0
+        fi
+        echo "WARN: Fedora ${cand} has no fc${cand} kernel on Koji yet; trying ${cand} - 1" >&2
+        cand="$((cand - 1))"
+    done
+    echo "FATAL: no Fedora release with an fc<N> kernel on Koji found at/under ${n}" >&2
+    return 1
+}
+
+# True (0) iff Fedora release $1 has at least one `kernel` build tagged .fc<$1> on
+# Koji. Scans kernel version dirs high->low and returns as soon as one fc<N> build
+# is seen, so it is cheap in the common case.
+koji_has_fedora_kernel() {
+    local rel="$1" base v rel_dir
+    base="https://kojipkgs.fedoraproject.org/packages/kernel"
+    for v in $(curl -fsSL --retry 3 "${base}/" 2>/dev/null \
+               | grep -oE 'href="[0-9][^"]*/"' | sed 's/href="//; s|/"||' | sort -V | tac); do
+        rel_dir="$(curl -fsSL --retry 2 "${base}/${v}/" 2>/dev/null \
+                   | grep -oiE 'href="[^"]*\.fc'"${rel}"'/"' | head -1)"
+        [ -n "${rel_dir}" ] && return 0
+    done
+    return 1
+}
+
+# Echo "VERSION RELEASE" of the HIGHEST `kernel` build tagged .fc<rel> on Koji --
+# i.e. the current Fedora-stable kernel NEVRA (e.g. "7.0.12 201.fc44"). This is
+# what the hwe variant swaps the inherited kernel for. Scans version dirs
+# high->low, picks the highest fc<rel> release under the first matching version.
+# FATALs if none found.
+#
+# Args: <fedora-release-number>  ->  echoes "<VERSION> <RELEASE>"
+koji_latest_fedora_kernel_vr() {
+    local rel="$1" base v r
+    base="https://kojipkgs.fedoraproject.org/packages/kernel"
+    for v in $(curl -fsSL --retry 3 "${base}/" 2>/dev/null \
+               | grep -oE 'href="[0-9][^"]*/"' | sed 's/href="//; s|/"||' | sort -V | tac); do
+        r="$(curl -fsSL --retry 2 "${base}/${v}/" 2>/dev/null \
+             | grep -oiE 'href="[^"]*\.fc'"${rel}"'/"' | sed 's/href="//; s|/"||' \
+             | sort -V | tail -1)"
+        if [ -n "${r}" ]; then printf '%s %s\n' "${v}" "${r}"; return 0; fi
+    done
+    echo "FATAL: no kernel build tagged .fc${rel} found on Koji" >&2
+    return 1
+}
+
 # Print the installed kernel NEVR as VERSION-RELEASE (e.g. 6.19.14-101.fc43).
 # Derived from kernel-core so it always tracks the *actually installed* kernel,
 # whichever flavor (stock / hwe / rt / vanilla) put it there.
@@ -50,38 +162,44 @@ kver_full() {
 
 # --- repo helpers ------------------------------------------------------------
 
-# Write a temporary, DISABLED Fedora 43 Everything+updates repo pair so we can
-# `dnf download` a handful of fc43 RPMs without letting dnf resolve the whole
-# el10 base against fc43 (no glibc/python cascade). Pass a tag prefix used both
-# for the repo file name and the [section] ids.
+# Write a temporary, DISABLED Fedora <rel> Everything+updates repo pair so we can
+# `dnf download` a handful of fc<rel> RPMs without letting dnf resolve the whole
+# el<N> base against Fedora (no glibc/python cascade). Pass a tag prefix used both
+# for the repo file name and the [section] ids, and the Fedora release number.
 #
-# Usage: write_fedora43_repo <tag>     # e.g. write_fedora43_repo f43fix
+# Usage: write_fedora_repo <tag> <rel>   # e.g. write_fedora_repo f44fix 44
 # Creates /etc/yum.repos.d/_<tag>.repo with sections [<tag>] and [<tag>-updates],
 # both enabled=0. Remove with: rm -f /etc/yum.repos.d/_<tag>.repo
-write_fedora43_repo() {
-    local tag="$1" a fed
+write_fedora_repo() {
+    local tag="$1" rel="$2" a fed
+    [ -n "${tag}" ] || { echo "FATAL: write_fedora_repo needs a tag" >&2; return 1; }
+    printf '%s' "${rel}" | grep -qE '^[0-9]+$' \
+        || { echo "FATAL: write_fedora_repo needs a numeric Fedora release (got '${rel}')" >&2; return 1; }
     a="$(arch)"
     fed="https://dl.fedoraproject.org/pub/fedora/linux"
     printf '%s\n' \
-      "[${tag}]" "name=${tag}" "baseurl=${fed}/releases/43/Everything/${a}/os/" 'enabled=0' 'gpgcheck=0' \
-      "[${tag}-updates]" "name=${tag}-updates" "baseurl=${fed}/updates/43/Everything/${a}/" 'enabled=0' 'gpgcheck=0' \
+      "[${tag}]" "name=${tag}" "baseurl=${fed}/releases/${rel}/Everything/${a}/os/" 'enabled=0' 'gpgcheck=0' \
+      "[${tag}-updates]" "name=${tag}-updates" "baseurl=${fed}/updates/${rel}/Everything/${a}/" 'enabled=0' 'gpgcheck=0' \
       > "/etc/yum.repos.d/_${tag}.repo"
 }
 
-# Resolve & download the fc43 kernel-headers RPM whose VERSION LINE matches the
+# Resolve & download the fc<rel> kernel-headers RPM whose VERSION LINE matches the
 # running kernel's major.minor, into the current directory. kernel-headers is its
-# OWN SRPM whose version tracks the upstream linux release line (e.g. 6.19.x),
+# OWN SRPM whose version tracks the upstream linux release line (e.g. 7.0.x),
 # NOT the kernel build's NEVRA -- so it is NOT present at the kernel's Koji path,
-# and the fc43 release/updates repos only carry the GA + latest-update builds
-# (which can be a DIFFERENT line, e.g. 7.0.x while the kernel is 6.19.x). Pinning
-# to the kernel's version line keeps headers consistent with the kernel instead
-# of jumping ahead. We pick the highest 6.19.* kernel-headers fc43 build on Koji.
+# and the fc<rel> release/updates repos only carry the GA + latest-update builds
+# (which can be a DIFFERENT line while the kernel is on another). Pinning to the
+# kernel's version line keeps headers consistent with the kernel instead of
+# jumping ahead. We pick the highest <majmin>.* kernel-headers fc<rel> build on Koji.
 #
-# Args: <kernel-version e.g. 6.19.14>  -> echoes the downloaded filename.
-fetch_kernel_pinned_headers_fc43() {
-    local kver_v="$1" a majmin base vers bestv rel f http
+# Args: <kernel-version e.g. 7.0.12> <fedora-release e.g. 44>
+#       -> echoes the downloaded filename.
+fetch_kernel_pinned_headers() {
+    local kver_v="$1" rel="$2" a majmin base vers bestv build f http
+    printf '%s' "${rel}" | grep -qE '^[0-9]+$' \
+        || { echo "FATAL: fetch_kernel_pinned_headers needs a numeric Fedora release (got '${rel}')" >&2; return 1; }
     a="$(arch)"
-    majmin="$(printf '%s' "${kver_v}" | cut -d. -f1-2)"   # 6.19.14 -> 6.19
+    majmin="$(printf '%s' "${kver_v}" | cut -d. -f1-2)"   # 7.0.12 -> 7.0
     base="https://kojipkgs.fedoraproject.org/packages/kernel-headers"
 
     # Highest kernel-headers version dir matching <majmin>.*
@@ -91,17 +209,17 @@ fetch_kernel_pinned_headers_fc43() {
     bestv="$(printf '%s\n' "${vers}" | tail -1)"
     [ -n "${bestv}" ] || { echo "FATAL: no kernel-headers build matching ${majmin}.* on Koji" >&2; return 1; }
 
-    # Highest fc43 release under that version.
-    rel="$(curl -fsSL --retry 3 "${base}/${bestv}/" 2>/dev/null \
-           | grep -oiE 'href="[0-9][^"]*\.fc43/"' \
+    # Highest fc<rel> release under that version.
+    build="$(curl -fsSL --retry 3 "${base}/${bestv}/" 2>/dev/null \
+           | grep -oiE 'href="[0-9][^"]*\.fc'"${rel}"'/"' \
            | sed 's/href="//; s|/"||' | sort -V | tail -1)"
-    [ -n "${rel}" ] || { echo "FATAL: no fc43 kernel-headers build under ${bestv} on Koji" >&2; return 1; }
+    [ -n "${build}" ] || { echo "FATAL: no fc${rel} kernel-headers build under ${bestv} on Koji" >&2; return 1; }
 
-    f="kernel-headers-${bestv}-${rel}.${a}.rpm"
-    http="$(curl -fsSL --retry 3 -o "${f}" -w '%{http_code}' "${base}/${bestv}/${rel}/${a}/${f}" 2>/dev/null || true)"
+    f="kernel-headers-${bestv}-${build}.${a}.rpm"
+    http="$(curl -fsSL --retry 3 -o "${f}" -w '%{http_code}' "${base}/${bestv}/${build}/${a}/${f}" 2>/dev/null || true)"
     test -s "${f}" \
         || { echo "FATAL: cannot fetch ${f} from Koji (HTTP ${http})" >&2; return 1; }
-    echo "Pinned kernel-headers to ${bestv}-${rel} (kernel line ${majmin}.x)" >&2
+    echo "Pinned kernel-headers to ${bestv}-${build} (kernel line ${majmin}.x, fc${rel})" >&2
     printf '%s' "${f}"
 }
 
@@ -114,4 +232,156 @@ ensure_versionlock() {
             || true
     fi
     dnf versionlock --help >/dev/null 2>&1
+}
+
+# --- toolchain alignment for out-of-tree module builds -----------------------
+
+# Print the GCC MAJOR version the installed kernel was built with, read from the
+# kernel-devel tree's .config (CONFIG_GCC_VERSION, e.g. 160101 -> 16). Empty if
+# the kernel wasn't built with gcc or the config can't be read.
+# Args: <kver uname id>
+kernel_gcc_major() {
+    local kver="$1" cfg v
+    cfg="/usr/src/kernels/${kver}/.config"
+    [ -f "${cfg}" ] || cfg="/usr/lib/modules/${kver}/config"
+    [ -f "${cfg}" ] || return 0
+    v="$(grep -E '^CONFIG_GCC_VERSION=' "${cfg}" 2>/dev/null | grep -oE '[0-9]+' | head -1)"
+    [ -n "${v}" ] || { v="$(grep -E '^CONFIG_CC_VERSION_TEXT=' "${cfg}" 2>/dev/null | grep -oiE 'gcc \(GCC\) [0-9]+' | grep -oE '[0-9]+' | head -1)"; printf '%s' "${v}"; return 0; }
+    # CONFIG_GCC_VERSION is MMmmpp (e.g. 160101 -> major 16). Strip the last 4.
+    printf '%s' "$(( v / 10000 ))"
+}
+
+# Ensure the BUILD toolchain can compile out-of-tree modules for a Fedora kernel
+# that was built with a NEWER gcc than the el<N> base's default gcc. Fedora
+# kernels (>= 7.0 / fc44) are built with gcc 16, but the el10 base's default gcc
+# is 14 -- and the kernel's scripts/Makefile.build builds external modules with
+# -Werror=attributes, so gcc 14 (which doesn't know the gcc-15+ __counted_by()
+# flexible-array attribute the headers use) HARD-FAILS the build with
+# "'counted_by' attribute directive ignored [-Werror=attributes]". The OpenZFS /
+# hid-tmff2 source builds then fail.
+#
+# Fix WITHOUT a glibc cascade: use a `gcc-toolset-<N>` -- a self-contained newer
+# GCC packaged for el<N> (no glibc swap). We DERIVE the kernel's gcc major and, if
+# the default gcc is older, install the highest available gcc-toolset and PREPEND
+# its bin to PATH so plain `gcc`/`cc`/`g++` become the newer compiler for THIS
+# process and every sub-build (incl. the kmod rpmbuild). gcc-toolset-15 (GCC 15)
+# already understands __counted_by(), so it satisfies a gcc-16-built kernel (the
+# "compiler differs" note is only a warning, not fatal).
+#
+# No-op for el<N> kernels (built with the el gcc already present) or when the
+# default gcc already satisfies the kernel. Best-effort: warns + returns 0 if it
+# can't align (the caller's build then fails loudly if the gcc really is too old).
+# Exports PATH (so callers must run it in their own shell, not a subshell).
+#
+# Args: <kver uname id>
+ensure_kernel_gcc() {
+    local kver="$1" need have ts tsmajor tsbin best
+    need="$(kernel_gcc_major "${kver}")"
+    have="$(gcc -dumpversion 2>/dev/null | cut -d. -f1)"
+    [ -n "${need}" ] || { echo "ensure_kernel_gcc: kernel ${kver} not gcc-built or no config; leaving gcc ${have:-?}" >&2; return 0; }
+    [ -n "${have}" ] || { echo "ensure_kernel_gcc: no host gcc?!" >&2; return 0; }
+    if [ "${have}" -ge "${need}" ] 2>/dev/null; then
+        echo "ensure_kernel_gcc: default gcc ${have} >= kernel gcc ${need}; OK" >&2
+        return 0
+    fi
+
+    # Find the highest gcc-toolset-<N> whose actual compiler subpackage
+    # (gcc-toolset-<N>-gcc) is installable -- querying the bare metapackage can
+    # match a stub that doesn't exist as a real toolset. Match only the *-gcc rows.
+    best="$(dnf -q list --available 'gcc-toolset-*-gcc' 2>/dev/null \
+            | grep -oE 'gcc-toolset-[0-9]+-gcc' | grep -oE '[0-9]+' | sort -n | tail -1)"
+    # Also consider an already-installed one.
+    local inst
+    inst="$(rpm -qa 'gcc-toolset-*-gcc' 2>/dev/null | grep -oE 'gcc-toolset-[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1)"
+    [ -n "${inst}" ] && { [ -z "${best}" ] || [ "${inst}" -gt "${best}" ]; } 2>/dev/null && best="${inst}"
+    [ -n "${best}" ] || { echo "WARN: no gcc-toolset available to satisfy kernel gcc ${need}; keeping gcc ${have}" >&2; return 0; }
+
+    ts="gcc-toolset-${best}"
+    if ! rpm -q "${ts}-gcc" >/dev/null 2>&1; then
+        dnf -y install --setopt=install_weak_deps=False "${ts}" \
+            || dnf -y install --setopt=install_weak_deps=False "${ts}-gcc" "${ts}-binutils" \
+            || { echo "WARN: cannot install ${ts}; keeping gcc ${have}" >&2; return 0; }
+    fi
+    tsbin="/opt/rh/${ts}/root/usr/bin"
+    [ -x "${tsbin}/gcc" ] || { echo "WARN: ${tsbin}/gcc missing after install; keeping gcc ${have}" >&2; return 0; }
+    export PATH="${tsbin}:${PATH}"
+    hash -r 2>/dev/null || true
+    tsmajor="$(gcc -dumpversion 2>/dev/null | cut -d. -f1)"
+    echo "ensure_kernel_gcc: kernel gcc ${need} > default gcc ${have}; using ${ts} (gcc ${tsmajor}) via PATH" >&2
+    [ "${tsmajor}" -ge 15 ] 2>/dev/null \
+        || echo "WARN: ${ts} gcc is ${tsmajor}; may still lack __counted_by support" >&2
+    return 0
+}
+
+# --- OpenZFS version selection (NEVER hardcode a kernel ceiling) --------------
+
+# Compare two dotted versions. Echo 0 if $1 == $2, 1 if $1 > $2, 2 if $1 < $2.
+# Uses `sort -V`; only major.minor(.patch) numeric versions.
+ver_cmp() {
+    local a="$1" b="$2" hi
+    [ "${a}" = "${b}" ] && { echo 0; return; }
+    hi="$(printf '%s\n%s\n' "${a}" "${b}" | sort -V | tail -1)"
+    [ "${hi}" = "${a}" ] && echo 1 || echo 2
+}
+
+# Read the Linux-Maximum field from an OpenZFS git ref's META file (e.g. "7.0").
+# Args: <ref e.g. zfs-2.4.3 | master>  -> echoes the max kernel major.minor.
+openzfs_linux_max() {
+    local ref="$1" m
+    m="$(curl -fsSL --retry 3 "https://raw.githubusercontent.com/openzfs/zfs/${ref}/META" 2>/dev/null \
+         | grep -iE '^Linux-Maximum:' | grep -oE '[0-9]+\.[0-9]+' | head -1)"
+    [ -n "${m}" ] || return 1
+    printf '%s' "${m}"
+}
+
+# Echo the latest STABLE (non-prerelease) OpenZFS release tag (e.g. zfs-2.4.3),
+# from the GitHub releases API. FATAL if it can't resolve one.
+openzfs_latest_stable_tag() {
+    local t
+    t="$(curl -fsSL --retry 3 'https://api.github.com/repos/openzfs/zfs/releases?per_page=30' 2>/dev/null \
+         | python3 -c '
+import sys, json
+try:
+    rels = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+cands = [r["tag_name"] for r in rels
+         if not r.get("prerelease") and not r.get("draft")
+         and r.get("tag_name", "").startswith("zfs-")]
+def key(t):
+    import re
+    return [int(x) for x in re.findall(r"\d+", t)]
+cands.sort(key=key)
+print(cands[-1] if cands else "")
+' 2>/dev/null)"
+    [ -n "${t}" ] || { echo "FATAL: cannot resolve latest stable OpenZFS tag from GitHub API" >&2; return 1; }
+    printf '%s' "${t}"
+}
+
+# Pick the OpenZFS git ref that SUPPORTS kernel major.minor $1.
+# Strategy: prefer the latest STABLE release if its Linux-Maximum >= the kernel's
+# major.minor; otherwise fall back to `master` if ITS Linux-Maximum >= the kernel.
+# If even master can't support the kernel, echo nothing and return 1 (caller must
+# feasibility-gate: skip ZFS for that variant, do NOT fake it).
+#
+# Args: <kernel-major.minor e.g. 7.0>  -> echoes a usable ref, or fails.
+openzfs_ref_for_kernel() {
+    local kmm="$1" stable smax mmax
+    stable="$(openzfs_latest_stable_tag)" || return 1
+    smax="$(openzfs_linux_max "${stable}")" \
+        || { echo "FATAL: cannot read Linux-Maximum from ${stable} META" >&2; return 1; }
+    # stable supports it?  kmm <= smax
+    if [ "$(ver_cmp "${kmm}" "${smax}")" != "1" ]; then
+        echo "OpenZFS: kernel ${kmm} <= ${stable} Linux-Maximum ${smax} -> using ${stable}" >&2
+        printf '%s' "${stable}"; return 0
+    fi
+    # else try master.
+    mmax="$(openzfs_linux_max master)" \
+        || { echo "FATAL: cannot read Linux-Maximum from master META" >&2; return 1; }
+    if [ "$(ver_cmp "${kmm}" "${mmax}")" != "1" ]; then
+        echo "OpenZFS: kernel ${kmm} > stable max ${smax} but <= master Linux-Maximum ${mmax} -> using master" >&2
+        printf '%s' master; return 0
+    fi
+    echo "OpenZFS: kernel ${kmm} exceeds even master Linux-Maximum ${mmax}; no supported ref" >&2
+    return 1
 }

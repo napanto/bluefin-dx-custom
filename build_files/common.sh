@@ -23,7 +23,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/lib.sh"
 
 ARCH="$(arch)"
-echo "=== common.sh: layering shared additions (arch=${ARCH}) ==="
+EL="$(el_version)" || { echo "FATAL: cannot derive el version"; exit 1; }
+STREAM="$(centos_stream_token)" || { echo "FATAL: cannot derive centos-stream token"; exit 1; }
+echo "=== common.sh: layering shared additions (arch=${ARCH} el=${EL} stream=${STREAM}) ==="
 
 # ===========================================================================
 # ### PACKAGES
@@ -56,15 +58,15 @@ dnf -y install --setopt=install_weak_deps=False \
 # ### REALTIME TOOLS: realtime-setup, tuna (ALL variants)
 # ===========================================================================
 # Ship realtime-setup + tuna in EVERY tag (not just the RT kernels). `tuna` is in
-# the el10 baseos repo, but `realtime-setup` (+ tuned-profiles-realtime) lives
-# only in the CentOS Stream 10 RT repo -- enable it just for this install (the RT
+# the el<N> baseos repo, but `realtime-setup` (+ tuned-profiles-realtime) lives
+# only in the CentOS Stream <N> RT repo -- enable it just for this install (the RT
 # kernels already pull these transitively; installing here is idempotent for them
 # and adds them to the stock/hwe/vanilla tags). This does NOT drag in the RT
-# kernel.
+# kernel. The repo URL follows the base's el version (<N>-stream), never hardcoded.
 cat > /etc/yum.repos.d/_centos-rt-tools.repo <<EOF
 [centos-rt-tools]
-name=CentOS Stream 10 - RT (tools)
-baseurl=https://mirror.stream.centos.org/10-stream/RT/${ARCH}/os/
+name=CentOS Stream ${EL} - RT (tools)
+baseurl=https://mirror.stream.centos.org/${STREAM}/RT/${ARCH}/os/
 enabled=0
 gpgcheck=0
 EOF
@@ -80,20 +82,58 @@ rm -f /etc/yum.repos.d/_centos-rt-tools.repo
 # ===========================================================================
 # ### EXTRA TOOLS (Fedora-only): nicstat, tiptop
 # ===========================================================================
-# Not packaged for el10/EPEL10, but exist in Fedora 43 with el10-satisfiable
-# runtime deps. Download the fc43 RPMs from a DISABLED fc43 repo and install
-# them; deps resolve from the el10 base (no fc43 cascade). Fail loudly if a dep
-# can't be satisfied.
-write_fedora43_repo f43extra
+# Not packaged for el<N>/EPEL<N>, but exist in Fedora (latest stable, detected
+# dynamically) with el<N>-satisfiable runtime deps. Download the fc<latest> RPMs
+# from a DISABLED Fedora repo and install them; deps resolve from the el<N> base
+# (no Fedora cascade). Fail loudly if a dep can't be satisfied.
+FREL="$(latest_fedora)" || { echo "FATAL: cannot detect latest stable Fedora release"; exit 1; }
+echo "--- extra tools from Fedora ${FREL} ---"
+write_fedora_repo fxextra "${FREL}"
 EXTRA_WORK="$(mktemp -d)"; cd "${EXTRA_WORK}"
 dnf download -y --nogpgcheck --arch="${ARCH},noarch" \
-    --disablerepo='*' --enablerepo='f43extra*' nicstat tiptop \
-    || { echo "FATAL: cannot download nicstat/tiptop from Fedora 43"; exit 1; }
+    --disablerepo='*' --enablerepo='fxextra*' nicstat tiptop \
+    || { echo "FATAL: cannot download nicstat/tiptop from Fedora ${FREL}"; exit 1; }
 dnf -y install --setopt=install_weak_deps=False ./nicstat-*.rpm ./tiptop-*.rpm
 command -v nicstat >/dev/null && command -v tiptop >/dev/null \
     || { echo "FATAL: nicstat/tiptop not on PATH after install"; exit 1; }
-rm -f /etc/yum.repos.d/_f43extra.repo
+rm -f /etc/yum.repos.d/_fxextra.repo
 cd /; rm -rf "${EXTRA_WORK}"
+
+# ===========================================================================
+# ### NTSYNC AUTOLOAD (ALL variants): /dev/ntsync for Wine/Proton
+# ===========================================================================
+# Install Fedora's `ntsync-autoload` (noarch) -- it ships a single file,
+# /usr/lib/modules-load.d/ntsync.conf containing "ntsync", which autoloads the
+# in-kernel ntsync driver at boot so /dev/ntsync appears for Wine/Proton.
+#
+# Source: it is a real Fedora package (the Fedora 44 NTSYNC change), noarch with
+# NO runtime deps, so it installs cleanly on ANY base regardless of el version.
+# We pull it from the same DISABLED Fedora repo pattern as the extra tools.
+#
+# CAVEAT (documented): the ntsync KERNEL DRIVER was mainlined in Linux 6.14. So:
+#   * inert on el<N> 6.12.x kernels (stock :lts, rt :lts-rt) -- they lack
+#     CONFIG_NTSYNC (verified absent, not backported), so the module won't exist
+#     and /dev/ntsync won't appear. The package installs fine but does nothing.
+#   * functional on :lts-hwe (now latest-Fedora 7.0.x, CONFIG_NTSYNC=m),
+#     :lts-vanilla and :lts-vanilla-rt (mainline >= 6.14).
+# We install it EVERYWHERE so every variant is ready the moment its kernel
+# supports ntsync; it is harmless where inert.
+write_fedora_repo fxntsync "${FREL}"
+NT_WORK="$(mktemp -d)"; cd "${NT_WORK}"
+dnf download -y --nogpgcheck --arch=noarch \
+    --disablerepo='*' --enablerepo='fxntsync*' ntsync-autoload \
+    || { echo "FATAL: cannot download ntsync-autoload from Fedora ${FREL}"; exit 1; }
+# noarch, zero deps -> install the local RPM directly.
+dnf -y install --setopt=install_weak_deps=False ./ntsync-autoload-*.noarch.rpm \
+    || rpm -Uvh --nodeps ./ntsync-autoload-*.noarch.rpm \
+    || { echo "FATAL: cannot install ntsync-autoload"; exit 1; }
+test -f /usr/lib/modules-load.d/ntsync.conf \
+    || { echo "FATAL: ntsync-autoload did not ship /usr/lib/modules-load.d/ntsync.conf"; exit 1; }
+grep -qx ntsync /usr/lib/modules-load.d/ntsync.conf \
+    || { echo "FATAL: ntsync.conf does not request the ntsync module"; exit 1; }
+rm -f /etc/yum.repos.d/_fxntsync.repo
+cd /; rm -rf "${NT_WORK}"
+echo "ntsync-autoload installed (inert on kernels < 6.14: el<N> 6.12 stock/rt)"
 
 # ===========================================================================
 # ### UDEV: CIE ACR122U smart-card reader

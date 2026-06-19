@@ -3,26 +3,32 @@
 # Custom Bluefin DX bootc image for napanto -- ONE Containerfile, FIVE variants.
 #
 # A single, centralized set of "additions" (packages + observability tools +
-# CIE/Thrustmaster udev rules + the hid-tmff2 FFB kmod) is applied to every
-# variant via build_files/. The ONLY thing that differs per variant is the base
-# image and the kernel handling, both passed in as build args:
+# ntsync autoload + CIE/Thrustmaster udev rules + a rebuilt OpenZFS + the
+# hid-tmff2 FFB kmod) is applied to every variant via build_files/. The ONLY
+# thing that differs per variant is the base image and the kernel handling, both
+# passed in as build args:
 #
 #   BASE_IMAGE      the ublue bluefin-dx base to build on.
 #   KERNEL_FLAVOR   how build_files/kernel.sh treats the kernel + the
 #                   kernel-coupled userspace (perf/kernel-tools/...).
 #
-#   Tag                | BASE_IMAGE                                | KERNEL_FLAVOR
-#   -------------------|-------------------------------------------|--------------
-#   :lts               | ghcr.io/ublue-os/bluefin-dx:lts           | stock
-#   :lts-rt            | ghcr.io/ublue-os/bluefin-dx:lts           | rt-el10
-#   :lts-hwe           | ghcr.io/ublue-os/bluefin-dx:lts-hwe       | hwe
-#   :lts-vanilla       | ghcr.io/ublue-os/bluefin-dx:lts           | vanilla
-#   :lts-vanilla-rt    | ghcr.io/ublue-os/bluefin-dx:lts           | vanilla-rt
+#   Tag                | BASE_IMAGE                                | KERNEL_FLAVOR | ZFS_REQUIRE
+#   -------------------|-------------------------------------------|---------------|------------
+#   :lts               | ghcr.io/ublue-os/bluefin-dx:lts           | stock         | 1
+#   :lts-rt            | ghcr.io/ublue-os/bluefin-dx:lts           | rt-el10       | 0
+#   :lts-hwe           | ghcr.io/ublue-os/bluefin-dx:lts-hwe       | hwe           | 1
+#   :lts-vanilla       | ghcr.io/ublue-os/bluefin-dx:lts           | vanilla       | 0
+#   :lts-vanilla-rt    | ghcr.io/ublue-os/bluefin-dx:lts           | vanilla-rt    | 0
+#
+# ZFS_REQUIRE=1 turns a failed ZFS (re)build into a hard FATAL (variants we expect
+# ZFS on); 0 feasibility-gates it (rt / vanilla-mainline kernels may legitimately
+# have no supported OpenZFS or break PREEMPT_RT -> build stays green without zfs).
 #
 # Build, e.g.:
 #   podman build \
 #     --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts-hwe \
 #     --build-arg KERNEL_FLAVOR=hwe \
+#     --build-arg ZFS_REQUIRE=1 \
 #     -t ghcr.io/napanto/bluefin-dx-custom:lts-hwe .
 
 ARG BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts-hwe
@@ -55,21 +61,35 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     chmod +x /tmp/build_files/*.sh && /tmp/build_files/kernel.sh
 
 # ============================================================================
-# STEP 2: COMMON -- the shared additions (packages + extra tools + CIE rule).
+# STEP 2: COMMON -- the shared additions (packages + extra tools + ntsync + CIE).
 # ============================================================================
 RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/common.sh
 
 # ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.
-# (hwe: swap llvm-libs to fc43 LAST -- after bcc dragged in el10 llvm -- so perf
-#  links the LLVM_21.1/XCore symbol set and actually runs. No-op otherwise.)
+# (hwe/vanilla*: swap llvm-libs to fc<latest> LAST -- after bcc dragged in el<N>
+#  llvm -- so the Fedora perf links its LLVM symbol set and actually runs. No-op
+#  for stock/rt-el10, which use the el<N> perf + el<N> llvm.)
 # ============================================================================
 RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/kernel_post.sh
 
 # ============================================================================
-# STEP 4: hid-tmff2 -- build the FFB kmod against the now-final kernel-devel.
+# STEP 4: ZFS -- rebuild OpenZFS (kmod + matching userspace) from source against
+# the now-final kernel-devel, so ZFS works on the kernel-swapped variants too.
+# stock keeps the base kmod-zfs (kernel untouched). Feasibility-gated: if ZFS
+# genuinely can't build for a variant's kernel it is left absent (build stays
+# green) rather than faked -- unless ZFS_REQUIRE=1 (set per-variant in CI for the
+# variants we expect to work).
+# ============================================================================
+ARG ZFS_REQUIRE=0
+ENV ZFS_REQUIRE=${ZFS_REQUIRE}
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/zfs.sh
+
+# ============================================================================
+# STEP 5: hid-tmff2 -- build the FFB kmod against the now-final kernel-devel.
 # ============================================================================
 RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/hid-tmff2.sh

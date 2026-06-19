@@ -11,21 +11,25 @@ handled.
 
 | Tag | Base | Kernel | Kernel-coupled userspace | ZFS |
 | --- | --- | --- | --- | --- |
-| **`:lts`** | `ublue-os/bluefin-dx:lts` | stock **el10** kernel (unchanged) | el10 — already matches, **no swap** | **kept** |
-| **`:lts-rt`** | `ublue-os/bluefin-dx:lts` | CentOS Stream 10 **`kernel-rt`** (el10) | el10 — still matches, **no swap** | **dropped** |
-| **`:lts-hwe`** | `ublue-os/bluefin-dx:lts-hwe` | **Fedora 43 HWE** kernel | swapped to exact **`fc43`** NEVRA (the *bug-fix*) | **kept** |
-| **`:lts-vanilla`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel` (`*.vanilla.fc43`) | realigned to the **vanilla** NEVRA | **dropped** |
-| **`:lts-vanilla-rt`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel-rt` | realigned to the **vanilla** NEVRA | **dropped** |
+| **`:lts`** | `ublue-os/bluefin-dx:lts` | stock **el10** kernel (unchanged) | el10 — already matches, **no swap** | **kept** (base `kmod-zfs`) |
+| **`:lts-rt`** | `ublue-os/bluefin-dx:lts` | CentOS Stream 10 **`kernel-rt`** (el10) | el10 — still matches, **no swap** | **rebuilt** from source (RT-gated) |
+| **`:lts-hwe`** | `ublue-os/bluefin-dx:lts-hwe` | **latest stable Fedora** kernel (currently **fc44 / 7.0.x**) | swapped to the same **`fc<latest>`** NEVRA | **rebuilt** from source |
+| **`:lts-vanilla`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel` (`*.vanilla.fc<latest>`) | realigned to the **vanilla** NEVRA | **rebuilt** if a supporting OpenZFS ref exists |
+| **`:lts-vanilla-rt`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel-rt` | realigned to the **vanilla** NEVRA | **rebuilt** if supported (RT-gated) |
 
 All five share the **same additions** (see *What every variant adds* below); the
 kernel is the only axis of difference.
 
-> **`:lts-hwe` is the daily driver** and is byte-for-behavior identical to the
-> previous single-image build (same Koji bug-fix, same hid-tmff2, same rules).
+> **`:lts-hwe` is the daily driver.** It now tracks the **latest stable Fedora
+> release's kernel** (not the older fc43 kernel upstream pins) — detected
+> dynamically, so it follows Fedora 45/46/… automatically.
 
-Images are rebuilt **nightly** by GitHub Actions (and on every push). Kernel
-versions are **never hardcoded** — they are derived at build time, so each
-rebuild tracks whatever the base / Koji / the COPR currently ships.
+Images are rebuilt **nightly** by GitHub Actions (and on every push). **Nothing
+version-specific is hardcoded** — the el version (`rpm -E %rhel`), the latest
+stable Fedora release, the kernel NEVRA, and the OpenZFS release are all derived
+at build time, so each rebuild tracks whatever the base / Koji / the COPR / Fedora
+/ OpenZFS currently ship (and keeps working when bluefin moves to el11, when
+Fedora 45 ships, etc.).
 
 Image refs: **`ghcr.io/napanto/bluefin-dx-custom:<tag>`** (plus date-stamped
 `:<tag>.YYYYMMDD` tags for rollback).
@@ -98,25 +102,40 @@ sudo bootc rollback                                                   # previous
 
 ## Caveats per variant
 
-- **ZFS is dropped on the kernel-swapped variants** (`:lts-rt`, `:lts-vanilla`,
-  `:lts-vanilla-rt`). The base ships `kmod-zfs` built against *its own* kernel;
-  once we replace the kernel that module can't load, so the zfs packages are
-  removed and the initramfs is regenerated with **LVM/storage** support. Root is
-  LVM, so this is safe — but you lose ZFS on those tags. `:lts` and `:lts-hwe`
-  keep ZFS (their kernel matches the base's `kmod-zfs`).
+- **ZFS is REBUILT from source on the kernel-swapped variants**, not dropped. The
+  base ships `kmod-zfs` built against *its own* kernel; once we replace the kernel
+  that module can't load. Instead of losing ZFS, `build_files/zfs.sh` compiles
+  **OpenZFS (kmod + matching userspace) against the new kernel-devel** (mirroring
+  the hid-tmff2 source-build), verifies the `zfs.ko` `vermagic` matches and that
+  `modprobe zfs` resolves, and installs it. The OpenZFS release is **chosen
+  dynamically** per kernel: the latest **stable** OpenZFS if its `META`
+  `Linux-Maximum` covers the kernel, otherwise OpenZFS **`master`**.
+  - `:lts` keeps the base `kmod-zfs` (its kernel is untouched).
+  - `:lts-hwe` (latest-Fedora `7.0.x`) gets a source-built OpenZFS — stable
+    OpenZFS supports `7.0`.
+  - `:lts-rt` / `:lts-vanilla` / `:lts-vanilla-rt` get a source-built OpenZFS
+    **if** a supporting release exists. These are **feasibility-gated**: if the
+    kernel is newer than even OpenZFS `master`'s `Linux-Maximum`, or a
+    **PREEMPT_RT** kernel trips OpenZFS's GPL-only-symbol wall at `modpost`, ZFS
+    is left **absent for that one variant** (the build stays green) rather than
+    faked. The initramfs is always regenerated with **LVM/storage** support, so
+    these tags boot fine regardless (root is LVM).
 - **`:lts-vanilla` / `:lts-vanilla-rt` float.** They track the **latest** build
   in the `@kernel-vanilla/stable` COPR, which auto-prunes to a single build —
   there is no pinned version. A nightly rebuild may jump kernel versions. The
   COPR ships matching `perf`/`kernel-tools`/`libperf`/`python3-perf`/`kernel-headers`
-  at the same NEVR, so userspace stays aligned. This **replaces** the fc43
-  bug-fix on these tags.
+  at the same NEVR, so userspace stays aligned. Because the COPR currently tracks
+  mainline `7.1.x` (above stable OpenZFS's `7.0` ceiling), ZFS on these tags is
+  built from OpenZFS `master` when possible.
 - **`:lts-rt` / `:lts-vanilla-rt` are realtime kernels.** RT trades throughput
   for determinism — they are for **low-latency** workloads (audio, control), not
   gaming, where the stock or HWE kernel will perform better.
-- **`:lts-hwe` keeps the Koji bug-fix.** Upstream grafts an fc43 kernel onto the
-  el10 base but leaves the kernel-coupled tools at the el10 `6.12` baseline; this
-  image swaps them for the **exact fc43 NEVRA** matching the kernel (from Koji),
-  failing the build loudly if it can't. See *How the hwe bug-fix works* below.
+- **`:lts-hwe` now tracks the latest stable Fedora kernel.** Upstream grafts an
+  *older* Fedora kernel (fc43 / `6.19`) onto the el10 base; this image **swaps it
+  for the current latest-stable Fedora kernel** (fc44 / `7.0.x` and onward,
+  detected dynamically) and aligns the kernel-coupled userspace to that same
+  `fc<latest>` NEVRA from Koji, failing the build loudly if it can't. See
+  *How the hwe kernel swap works* below.
 
 ---
 
@@ -136,8 +155,19 @@ The additions are kernel-independent and applied to **all five** variants:
   `tuned-profiles-realtime` come from the CentOS Stream 10 RT repo (enabled only
   for that install — it does not drag in the RT kernel).
 - **Extra tools** (`common.sh` → `### EXTRA TOOLS`): `nicstat` and `tiptop`,
-  pulled from Fedora 43 (not in el10/EPEL10), with deps satisfied by the el10
-  base.
+  pulled from the **latest stable Fedora** (not in el10/EPEL10), with deps
+  satisfied by the el10 base.
+- **ntsync autoload** (`common.sh` → `### NTSYNC AUTOLOAD`): Fedora's noarch
+  `ntsync-autoload` package, which ships `/usr/lib/modules-load.d/ntsync.conf`
+  (one line: `ntsync`) so the in-kernel **ntsync** driver autoloads and
+  `/dev/ntsync` appears for Wine/Proton. Installed in **every** tag. **Caveat:**
+  the ntsync driver was mainlined in **Linux 6.14**, so it is **inert on the
+  el10 `6.12.x` kernels** (`:lts`, `:lts-rt`) — those lack `CONFIG_NTSYNC`
+  (verified absent, not backported), so the package installs but `/dev/ntsync`
+  never appears. It **works** on `:lts-hwe` (latest-Fedora `7.0.x`),
+  `:lts-vanilla` and `:lts-vanilla-rt` (mainline ≥ 6.14).
+- **ZFS** (`build_files/zfs.sh`): OpenZFS rebuilt from source against the variant's
+  kernel where the base `kmod-zfs` no longer matches (see *Caveats* above).
 - **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
   force-feedback driver (`hid-tmff-new.ko`), **built from source against the
   now-final `kernel-devel`** so its `vermagic` matches *whatever* kernel the
@@ -153,21 +183,45 @@ The additions are kernel-independent and applied to **all five** variants:
 ### Repository layout
 
 ```
-Containerfile              # ARG BASE_IMAGE + ARG KERNEL_FLAVOR; FROM ${BASE_IMAGE}
+Containerfile              # ARG BASE_IMAGE + KERNEL_FLAVOR + ZFS_REQUIRE; FROM ${BASE_IMAGE}
 build_files/
-  lib.sh                   # shared helpers (derive KVER, fc43 repo, COPR, versionlock)
+  lib.sh                   # shared helpers: derive el version + latest Fedora,
+                           #   Koji fetch, fcN repo, COPR, versionlock, OpenZFS ref pick
   kernel.sh                # dispatch on $KERNEL_FLAVOR: stock|hwe|rt-el10|vanilla|vanilla-rt
-  common.sh                # the shared additions: PACKAGES + EXTRA TOOLS + CIE assert
+  common.sh                # shared additions: PACKAGES + EXTRA TOOLS + ntsync + CIE assert
+  kernel_post.sh           # post-common per-flavor fix-up (Fedora llvm-libs swap for perf)
+  zfs.sh                   # rebuild OpenZFS (kmod + userspace) against the final kernel
   hid-tmff2.sh             # build the FFB kmod against the now-final kernel
 files/udev/                # udev rules COPY'd for all variants
-.github/workflows/build.yml  # matrix over the 5 {tag, base, flavor}
+.github/workflows/build.yml  # matrix over the 5 {tag, base, flavor, zfs_require}
 ```
 
 **Build order matters.** The Containerfile runs `kernel.sh` **first** (it sets
 the final kernel + matching `-devel` + aligns the kernel-coupled userspace),
-**then** `common.sh` (the kernel-independent additions), **then** `hid-tmff2.sh`
-(which builds against `/usr/src/kernels/<final kver>`), then `bootc container
+**then** `common.sh` (the kernel-independent additions incl. ntsync), **then**
+`kernel_post.sh` (the Fedora `llvm-libs` swap that makes `perf` run), **then**
+`zfs.sh` (builds OpenZFS against `/usr/src/kernels/<final kver>`), **then**
+`hid-tmff2.sh` (builds the FFB kmod against the same), then `bootc container
 lint`.
+
+### How versions are derived (nothing hardcoded)
+
+- **el / RHEL version** — `rpm -E %rhel` (cross-checked against `/etc/os-release`),
+  via `el_version()` in `lib.sh`. Everywhere `el10` / `10-stream` used to be
+  literal (the CentOS RT repo URLs, the kernel sanity checks) now follows the
+  base. *We never upgrade CentOS before bluefin does* — the build follows the
+  base's el version, so it keeps working when bluefin moves to el11.
+- **Latest stable Fedora** — `latest_fedora()` in `lib.sh`: max integer `version`
+  in `fedoraproject.org/releases.json` (GA-only, never preempts Beta), falling
+  back to the highest numeric dir under `.../releases/`, then **cross-checked**
+  against Koji (a release is only used once it has an `fc<N>` kernel build). Used
+  for the hwe kernel swap, the vanilla COPR chroot, the Fedora `llvm-libs`, and
+  the `nicstat`/`tiptop`/`ntsync-autoload` pulls. Keeps working at Fedora 45/46/….
+- **OpenZFS release** — `openzfs_ref_for_kernel()` reads each release's `META`
+  `Linux-Maximum` and picks the latest stable that supports the kernel, else
+  `master`, else fails the variant's ZFS cleanly.
+- All resolvers **`FATAL` loudly** when a version can't be resolved, rather than
+  silently mis-building.
 
 ### Build a variant locally
 
@@ -175,41 +229,100 @@ lint`.
 podman build \
   --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts-hwe \
   --build-arg KERNEL_FLAVOR=hwe \
+  --build-arg ZFS_REQUIRE=1 \
   -t ghcr.io/napanto/bluefin-dx-custom:lts-hwe .
 ```
 
-`BASE_IMAGE` / `KERNEL_FLAVOR` pairs per tag are in the table at the top of the
-`Containerfile`.
+`BASE_IMAGE` / `KERNEL_FLAVOR` / `ZFS_REQUIRE` triples per tag are in the table at
+the top of the `Containerfile` (and the workflow matrix). `ZFS_REQUIRE=1` makes a
+missing ZFS a hard failure (`:lts`, `:lts-hwe`); `0` feasibility-gates it
+(`:lts-rt`, `:lts-vanilla`, `:lts-vanilla-rt`).
 
 ---
 
-## How the `hwe` bug-fix works (and its fragility)
+## How the `hwe` kernel swap works (and its fragility)
 
-`perf`, `python3-perf`, `kernel-tools`, `kernel-tools-libs`, `libperf` are built
-from the **kernel** SRPM, so their exact NEVRA must equal the kernel's. For the
-`hwe` flavor, `build_files/kernel.sh`:
+The `hwe` flavor replaces the *older* Fedora kernel upstream grafts onto the el10
+base with the **current latest-stable Fedora kernel**, and aligns the
+kernel-coupled userspace (`perf`, `python3-perf`, `kernel-tools`,
+`kernel-tools-libs`, `libperf` — all built from the **kernel** SRPM, so their
+exact NEVRA must equal the kernel's) to that same kernel. In `build_files/kernel.sh`:
 
-1. Derives `KVER` from `kernel-core`, asserts it's `fc43`.
-2. Downloads those five RPMs at the **exact NEVRA from Fedora Koji**
-   (`kojipkgs.fedoraproject.org`), verifying each NEVRA.
-3. Also pulls **`fc43` `llvm-libs` (21.1) + `llvm-filesystem`**, because the
-   `fc43` `perf` links `libLLVM.so.21.1` (`LLVM_21.1` symbol set, including
-   targets el10's LLVM omits, e.g. XCore). This is the only non-kernel pin and it
-   does **not** trigger a glibc cascade (`fc43 llvm-libs` needs ≤ `GLIBC_2.38`;
-   el10 has `2.39`).
-4. `--force`-swaps the kernel-coupled set (their only unmet el10 "dep" is the
-   cosmetic `filesystem(unmerged-sbin-symlinks)`; el10 is merged-usr) and bumps
-   `kernel-headers`.
-5. Verifies every NEVRA matches `KVER` and that `perf --version` reports it —
-   **failing the build loudly** otherwise rather than shipping a mismatched perf.
+1. Detects the **latest stable Fedora** release (`latest_fedora()`), then resolves
+   the highest `kernel` build tagged `fc<latest>` on **Fedora Koji**
+   (`koji_latest_fedora_kernel_vr` — e.g. `7.0.12-201.fc44`). Never hardcoded.
+2. Downloads the full **`fc<latest>` kernel set** (`kernel`, `-core`, `-modules`,
+   `-modules-core`, `-modules-extra`, `-devel`, `-devel-matched`) **and** the five
+   kernel-coupled userspace RPMs at the exact NEVRA from Koji, verifying each.
+3. **Erases the inherited Fedora kernel** and installs the `fc<latest>` kernel set
+   (clean deps), then `--force`-swaps the kernel-coupled userspace + pinned
+   `kernel-headers` (their only unmet el10 "dep" is the cosmetic
+   `filesystem(unmerged-sbin-symlinks)`; el10 is merged-usr). **versionlocks** the
+   kernel so nothing drifts it within the build.
+4. The matching **`fc<latest>` `llvm-libs` + `llvm-filesystem`** swap is deferred
+   to `kernel_post.sh` (after `common.sh` installs bcc/el10-llvm), because the
+   Fedora `perf` links the Fedora `libLLVM` symbol set el10's LLVM omits.
+5. **Verifies** every userspace NEVRA matches the kernel and that `perf --version`
+   reports it — **failing the build loudly** otherwise.
+6. Drops the base's now-mismatched `kmod-zfs`, **regenerates the initramfs** with
+   LVM/storage support for the new kernel, and lets `zfs.sh` rebuild a matching
+   OpenZFS.
 
 `bpftool` / `libbpf` / `libtraceevent` are left at el10 on purpose (el10 ships
-newer builds than fc43; replacing them would be a downgrade).
+newer builds than Fedora; replacing them would be a downgrade).
 
-**Fragility:** the fix depends on Koji keeping the exact kernel-NEVRA RPMs.
-Fedora eventually prunes old Koji builds; if upstream pins an *old* HWE kernel
-whose RPMs are gone, the build fails loudly (by design) — bump the base, or use a
-different variant.
+**Fragility:** the swap depends on Koji keeping the latest `fc<latest>`
+kernel-NEVRA RPMs (it does, until the *next* build prunes them — and the resolver
+re-derives the newest each run). If the latest-Fedora kernel races ahead of what
+OpenZFS `master` supports, `:lts-hwe`'s ZFS would feasibility-gate (it does not
+today: F44's `7.0.x` is within stable OpenZFS's `7.0` ceiling). Either way the
+build fails loudly on a real userspace mismatch rather than shipping a broken
+`perf`.
+
+---
+
+## ZFS in all five images (`build_files/zfs.sh`)
+
+The base ships `kmod-zfs` built against *its own* kernel. Every variant that
+swaps the kernel would otherwise lose ZFS, so `zfs.sh` **rebuilds OpenZFS from
+source** against the variant's final kernel — the same approach as `hid-tmff2`:
+
+1. Derives the kernel uname id (`kver_full`) — never hardcoded.
+2. **Picks the OpenZFS release dynamically**: reads each release's `META`
+   `Linux-Maximum` and uses the **latest stable** OpenZFS (`zfs-2.4.x`,
+   `Linux-Maximum: 7.0`) if it covers the kernel; otherwise OpenZFS **`master`**
+   (`Linux-Maximum: 7.1`); otherwise it gives up cleanly for that variant.
+3. **Aligns the build toolchain** (`ensure_kernel_gcc`): the latest-Fedora /
+   vanilla kernels are built with a newer GCC than the el10 base's default
+   (`gcc 16` vs `gcc 14`); the kernel builds out-of-tree modules with
+   `-Werror=attributes`, so the older GCC hard-fails on the `gcc-15+`
+   `__counted_by()` attribute. We activate `gcc-toolset-15` (a self-contained
+   newer GCC for el10, no glibc cascade) via `PATH` when the kernel needs it.
+4. Installs the build deps (CRB + EPEL are already enabled on the bluefin base),
+   `git clone`s the chosen ref, and `./configure --with-linux=/usr/src/kernels/
+   <kver>` + `make && make install` (a **direct** source build, like `hid-tmff2`
+   — not `make rpm-kmod`, whose `rpmbuild` clean-env doesn't inherit the
+   `gcc-toolset` `PATH`) to install the **kmod + matching userspace** for that
+   exact kernel.
+5. **Verifies** the `zfs.ko` `vermagic` == the kernel and that `modprobe zfs`
+   would resolve — failing loudly (or feasibility-gating).
+
+**Per-variant outcome** (kernel versions as of writing):
+
+| Tag | Kernel | ZFS |
+| --- | --- | --- |
+| `:lts` | el10 `6.12.x` | **base `kmod-zfs`** (kept; kernel untouched) |
+| `:lts-hwe` | fc44 `7.0.12` | **built**, OpenZFS `zfs-2.4.3` (stable, max `7.0`) |
+| `:lts-rt` | el10-rt `6.12.x` | **built** if PREEMPT_RT doesn't trip the GPL-symbol wall (gated) |
+| `:lts-vanilla` | mainline `7.1.x` | **built** from OpenZFS `master` (max `7.1`); gated |
+| `:lts-vanilla-rt` | mainline-rt `7.1.x` | OpenZFS `master` **+** PREEMPT_RT (highest risk; gated) |
+
+**Feasibility gate.** For the variants where ZFS is not guaranteed (`rt`,
+`vanilla*`), the workflow sets `ZFS_REQUIRE=0`, so if the build genuinely can't
+produce a loadable `zfs.ko` (kernel above even `master`'s ceiling, or a PREEMPT_RT
+GPL-only-symbol `modpost` failure) the variant ships **without** ZFS and the build
+**stays green** — it is never faked. For `:lts` and `:lts-hwe` the workflow sets
+`ZFS_REQUIRE=1`, so a missing ZFS there is a **hard build failure**.
 
 ---
 

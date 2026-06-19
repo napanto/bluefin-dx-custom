@@ -28,6 +28,12 @@ test -d "/usr/src/kernels/${KVER}" \
 # for the module build. No weak deps.
 dnf -y install --setopt=install_weak_deps=False git-core elfutils-libelf-devel
 
+# Align the host gcc to the kernel's gcc major before building (see zfs.sh): the
+# Fedora 7.0/fc44 (hwe) and vanilla mainline kernels are built with a newer gcc
+# than the el10 base ships, and the out-of-tree module build trips
+# -Werror=attributes (gcc-16 __counted_by) otherwise. No-op for el<N> kernels.
+ensure_kernel_gcc "${KVER}" || true
+
 WORK="$(mktemp -d)"; cd "${WORK}"
 git clone --recurse-submodules --depth 1 \
     https://github.com/Kimplul/hid-tmff2.git

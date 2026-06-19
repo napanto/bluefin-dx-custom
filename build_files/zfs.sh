@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+#
+# zfs.sh -- make OpenZFS functional on EVERY variant by REBUILDING it (kmod +
+# matching userspace) from source against whatever kernel kernel.sh installed.
+#
+# Runs AFTER kernel.sh + common.sh + kernel_post.sh, BEFORE hid-tmff2.sh, so the
+# final kernel + its kernel-devel are at /usr/src/kernels/<kver> and the build
+# deps (gcc/make/...) common.sh might want are present.
+#
+# Mirrors the hid-tmff2 source-build pattern:
+#   * derive the kernel uname id (never hardcoded) from the installed kernel,
+#   * pick an OpenZFS git ref that SUPPORTS that kernel (META Linux-Maximum),
+#   * build kmod + userspace RPMs against /usr/src/kernels/<kver>,
+#   * install them, verify zfs.ko vermagic == kernel, and that depmod resolves it.
+#
+# POLICY per flavor:
+#   stock        the base already ships a kmod-zfs MATCHING the el<N> kernel
+#                (kernel untouched) -> KEEP it, do nothing here (only verify it's
+#                present). Rebuilding would be pointless and risk breaking it.
+#   hwe          kernel swapped to fc<latest> -> REBUILD against the new kernel.
+#   rt-el10      kernel-rt -> REBUILD against the RT kernel (PREEMPT_RT may break
+#                the build/load -- feasibility-gated, see ZFS_REQUIRE below).
+#   vanilla(-rt) mainline kernel -> REBUILD if a supporting OpenZFS ref exists
+#                (stable Linux-Maximum, else master); else feasibility-gate.
+#
+# FEASIBILITY GATE: if ZFS genuinely cannot be built for this variant's kernel
+# (no OpenZFS ref supports it, or PREEMPT_RT breaks the GPL-symbol modpost), we
+# do NOT fake it -- we leave zfs absent for THAT variant only and keep the build
+# green, unless ZFS_REQUIRE=1 is set (then we FATAL). The default keeps the matrix
+# green per the project's "feasibility-gate honestly" rule.
+#
+# Set ZFS_REQUIRE=1 in the environment to turn a failed ZFS build into a hard
+# FATAL for a variant where you EXPECT it to work (used as a guard).
+
+set -euxo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "${SCRIPT_DIR}/lib.sh"
+
+FLAVOR="${KERNEL_FLAVOR:?KERNEL_FLAVOR must be set}"
+ARCH="$(arch)"
+KVER="$(kver_full)"                          # uname id, e.g. 7.0.12-201.fc44.x86_64
+KMM="$(printf '%s' "${KVER}" | grep -oE '^[0-9]+\.[0-9]+')"   # 7.0
+ZFS_REQUIRE="${ZFS_REQUIRE:-0}"
+
+echo "=== zfs.sh: flavor=${FLAVOR} kernel=${KVER} (maj.min=${KMM}) ==="
+
+# Emit a one-line machine-readable status the CI verify step / logs can grep.
+zfs_status() { echo "ZFS_STATUS flavor=${FLAVOR} kernel=${KVER} $*"; }
+
+# Soft-fail helper: honor the feasibility gate. With ZFS_REQUIRE=1 this is FATAL.
+zfs_giveup() {
+    local why="$1"
+    if [ "${ZFS_REQUIRE}" = "1" ]; then
+        echo "FATAL: ZFS required but unavailable for ${FLAVOR} (${KVER}): ${why}"; exit 1
+    fi
+    zfs_status "result=skipped reason=${why}"
+    echo "--- zfs.sh: leaving ZFS absent for ${FLAVOR} (feasibility gate): ${why} ---"
+    dnf clean all || true
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# stock: keep the base's matching kmod-zfs. Just verify it's present + loadable.
+# ---------------------------------------------------------------------------
+if [ "${FLAVOR}" = "stock" ]; then
+    echo "--- stock: keeping base kmod-zfs (kernel untouched) ---"
+    if rpm -q kmod-zfs >/dev/null 2>&1 && rpm -q zfs >/dev/null 2>&1; then
+        # The base kmod targets the base kernel; confirm a zfs.ko exists for it.
+        if find "/usr/lib/modules/${KVER}" -name 'zfs.ko*' 2>/dev/null | grep -q .; then
+            zfs_status "result=kept source=base-kmod version=$(rpm -q --qf '%{VERSION}' kmod-zfs 2>/dev/null)"
+            echo "stock OK: base kmod-zfs present for ${KVER}"
+            exit 0
+        fi
+        echo "WARN: base kmod-zfs installed but no zfs.ko under /usr/lib/modules/${KVER}; rebuilding"
+    else
+        echo "WARN: stock base unexpectedly has no kmod-zfs; rebuilding from source"
+    fi
+    # fall through to a source rebuild as a safety net.
+fi
+
+# ---------------------------------------------------------------------------
+# All kernel-swapped flavors (+ stock fallback): rebuild OpenZFS from source.
+# ---------------------------------------------------------------------------
+
+# Pick the OpenZFS ref that supports this kernel (stable if possible, else master,
+# else give up cleanly).
+ZREF="$(openzfs_ref_for_kernel "${KMM}")" \
+    || zfs_giveup "no_openzfs_ref_supports_kernel_${KMM}"
+echo "--- building OpenZFS ${ZREF} against /usr/src/kernels/${KVER} ---"
+
+test -d "/usr/src/kernels/${KVER}" \
+    || zfs_giveup "missing_kernel_devel_tree_${KVER}"
+
+# Build deps. CRB + EPEL are already enabled on the bluefin base; zlib-ng-compat
+# -devel is the modern replacement for zlib-devel on el<N>/Fedora. Install what's
+# available (some names differ across el/Fedora) -- the configure step will FATAL
+# loudly if a hard dep is truly missing.
+dnf -y install --setopt=install_weak_deps=False \
+    gcc make autoconf automake libtool rpm-build kernel-rpm-macros \
+    libtirpc-devel libblkid-devel libuuid-devel systemd-devel openssl-devel \
+    libaio-devel libattr-devel libffi-devel libunwind-devel \
+    python3 python3-devel ncompress git-core dwarves \
+    || { echo "FATAL: cannot install OpenZFS build deps"; zfs_giveup "build_deps_unavailable"; }
+# zlib dev: prefer zlib-ng-compat-devel (el10/F), fall back to zlib-devel.
+dnf -y install --setopt=install_weak_deps=False zlib-ng-compat-devel \
+    || dnf -y install --setopt=install_weak_deps=False zlib-devel \
+    || { echo "FATAL: no zlib dev package"; zfs_giveup "zlib_devel_unavailable"; }
+
+# CRITICAL: out-of-tree module builds need a gcc that understands the attributes
+# the kernel was built with. Fedora 7.0/fc44 kernels are built with gcc 16; the
+# el10 base's default gcc is 14, which doesn't know the gcc-15+ __counted_by()
+# attribute the headers use -- and scripts/Makefile.build builds modules with
+# -Werror=attributes, so gcc 14 HARD-FAILS ("'counted_by' attribute directive
+# ignored"), making the OpenZFS config test compile fail ("CONFIG_MODULES ... no").
+# ensure_kernel_gcc activates gcc-toolset-15 (a self-contained newer gcc for el<N>,
+# no glibc cascade) via PATH when the kernel needs a newer gcc. No-op on el<N>
+# kernels (built with the el gcc already present).
+ensure_kernel_gcc "${KVER}" || true
+
+# Work in a scratch dir (cleaned up at the end).
+WORK="$(mktemp -d)"; cd "${WORK}"
+
+# Shallow-clone the chosen OpenZFS ref. For a tag this is one commit; for master
+# we take the tip (Linux-Maximum already checked to cover this kernel).
+git clone --depth 1 --branch "${ZREF}" https://github.com/openzfs/zfs.git \
+    || git clone --depth 1 https://github.com/openzfs/zfs.git
+cd zfs
+
+# Build the kmod + matching userspace DIRECTLY (./configure && make && make
+# install) -- NOT the `make rpm-kmod` RPM path. rpmbuild spawns a clean %build
+# environment that does NOT inherit our gcc-toolset PATH, so its inner configure
+# picks the el<N> system gcc again and fails ("C compiler cannot create
+# executables"/-Werror=attributes). A direct make honors the gcc-toolset gcc we
+# put on PATH via ensure_kernel_gcc, exactly like the hid-tmff2 source build does.
+#
+# We point configure at the EXACT kernel-devel so the resulting zfs.ko vermagic
+# matches ${KVER}, and install userspace under /usr (sbindir=/usr/sbin etc.) so
+# the zfs/zpool CLIs land on PATH. Passing --with-linux makes configure build
+# BOTH the userspace and the kernel module (config=all, the default here).
+./autogen.sh
+./configure \
+    --prefix=/usr --sbindir=/usr/sbin --libdir=/usr/lib64 \
+    --with-mounthelperdir=/usr/sbin --with-udevdir=/usr/lib/udev \
+    --with-systemdunitdir=/usr/lib/systemd/system \
+    --with-linux="/usr/src/kernels/${KVER}" \
+    --with-linux-obj="/usr/src/kernels/${KVER}" \
+    || { echo "configure failed (kernel ${KVER} likely unsupported by ${ZREF})"; zfs_giveup "openzfs_configure_failed"; }
+
+# Build everything (userspace libs/CLIs + the kernel module). If modpost hits the
+# PREEMPT_RT GPL-only-symbol wall (rt kernels), it blows up here -> feasibility gate.
+if ! make -j"$(nproc)" 2>&1 | tee /tmp/zfs-build.log; then
+    if grep -qiE 'GPL-incompatible|GPL-only symbol' /tmp/zfs-build.log; then
+        zfs_giveup "preempt_rt_gpl_symbol_wall"
+    fi
+    zfs_giveup "openzfs_make_failed"
+fi
+
+# Install userspace + the kernel module. `make install` installs both: the
+# userspace under --prefix, and the kmod under $(prefix)/lib/modules/${KVER}/extra
+# (i.e. /usr/lib/modules/${KVER}/extra/, since prefix=/usr).
+make install DESTDIR=/ \
+    || { echo "FATAL: 'make install' failed"; zfs_giveup "zfs_make_install_failed"; }
+
+cd /; rm -rf "${WORK}"
+
+# Drop build-only cruft `make install` leaves behind: static libs (.a) and
+# libtool archives (.la) for the zfs libs -- not needed at runtime on the image.
+rm -f /usr/lib64/libzfs*.a /usr/lib64/libzfs*.la \
+      /usr/lib64/libzpool*.a /usr/lib64/libzpool*.la \
+      /usr/lib64/libnvpair*.a /usr/lib64/libnvpair*.la \
+      /usr/lib64/libuutil*.a /usr/lib64/libuutil*.la \
+      /usr/lib64/libzfsbootenv*.a /usr/lib64/libzfsbootenv*.la 2>/dev/null || true
+
+# --- Verify: zfs.ko exists for THIS kernel, vermagic matches, depmod resolves. ---
+ZKO="$(find "/usr/lib/modules/${KVER}" -name 'zfs.ko*' 2>/dev/null | head -1)"
+[ -n "${ZKO}" ] || zfs_giveup "zfs.ko_not_installed_for_${KVER}"
+
+VM="$(modinfo -F vermagic "${ZKO}" | awk '{print $1}')"
+test "${VM}" = "${KVER}" \
+    || { echo "FATAL: zfs.ko vermagic ${VM} != kernel ${KVER}"; zfs_giveup "vermagic_mismatch_${VM}"; }
+
+# depmod so `modprobe zfs` would resolve at boot, then assert it WOULD resolve:
+# --show-depends prints the full insmod chain for ${KVER} without touching the
+# running kernel (we're in a container), and fails if zfs or any dep is missing
+# from modules.dep. That is exactly the "would modprobe resolve at boot" check.
+depmod "${KVER}"
+modprobe --set-version "${KVER}" --show-depends zfs \
+    || { echo "FATAL: 'modprobe zfs' would not resolve for ${KVER}"; zfs_giveup "modprobe_unresolved"; }
+
+# Userspace sanity: the zfs CLI is present and reports the built version. We
+# installed via `make install` (not RPM), so derive the version from `zfs version`
+# (falls back to the ZREF tag) rather than `rpm -q zfs`.
+command -v zfs >/dev/null \
+    || { echo "FATAL: zfs userspace CLI missing after install"; zfs_giveup "zfs_cli_missing"; }
+ZVER="$(zfs version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+[ -n "${ZVER}" ] || ZVER="${ZREF#zfs-}"
+
+zfs_status "result=built source=${ZREF} version=${ZVER} vermagic=${VM}"
+echo "zfs.sh OK: OpenZFS ${ZREF} (v${ZVER}) built for ${KVER}, vermagic matches, modprobe resolves"
+dnf clean all || true
+echo "=== zfs.sh done (flavor=${FLAVOR}) ==="

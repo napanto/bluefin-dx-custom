@@ -45,21 +45,32 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # zfs_require=1 makes a failed ZFS build a hard error for variants we
+          # EXPECT to have ZFS (stock keeps the base kmod; hwe is latest-Fedora
+          # 7.0.x which stable OpenZFS supports). For the rt / vanilla-mainline
+          # kernels ZFS is feasibility-gated (PREEMPT_RT GPL-symbol risk; mainline
+          # may exceed even OpenZFS master's Linux-Maximum) -> zfs_require=0, so
+          # the build stays green and zfs.sh reports honestly whether it built.
           - tag: lts
             base: ghcr.io/ublue-os/bluefin-dx:lts
             flavor: stock
+            zfs_require: "1"
           - tag: lts-rt
             base: ghcr.io/ublue-os/bluefin-dx:lts
             flavor: rt-el10
+            zfs_require: "0"
           - tag: lts-hwe
             base: ghcr.io/ublue-os/bluefin-dx:lts-hwe
             flavor: hwe
+            zfs_require: "1"
           - tag: lts-vanilla
             base: ghcr.io/ublue-os/bluefin-dx:lts
             flavor: vanilla
+            zfs_require: "0"
           - tag: lts-vanilla-rt
             base: ghcr.io/ublue-os/bluefin-dx:lts
             flavor: vanilla-rt
+            zfs_require: "0"
 
     steps:
       - name: Checkout
@@ -86,6 +97,7 @@ jobs:
             --pull=always \
             --build-arg BASE_IMAGE="${{ matrix.base }}" \
             --build-arg KERNEL_FLAVOR="${{ matrix.flavor }}" \
+            --build-arg ZFS_REQUIRE="${{ matrix.zfs_require }}" \
             -t "${IMAGE_NAME}:${{ matrix.tag }}" \
             -t "${IMAGE_NAME}:${DATE_TAG}" \
             -f Containerfile .
@@ -102,6 +114,7 @@ jobs:
           podman run --rm "${IMAGE_NAME}:${{ matrix.tag }}" bash -c '
             set -e
             FLAVOR="'"${{ matrix.flavor }}"'"
+            ZFS_REQUIRE="'"${{ matrix.zfs_require }}"'"
             # KVER = the real uname / module-dir name (rt carries a "+rt" suffix
             # that rpm VERSION-RELEASE.ARCH does NOT encode); read it from the dir
             # the hid-tmff2 kmod was installed under. KVR = rpm VERSION-RELEASE,
@@ -149,7 +162,33 @@ jobs:
             rpm -q realtime-setup tuned-profiles-realtime >/dev/null \
               || { echo "MISSING realtime-setup/tuned-profiles-realtime"; exit 1; }
             command -v tuna >/dev/null || { echo "MISSING tuna"; exit 1; }
-            echo "Verified ${FLAVOR}: kernel ${KVER}, perf OK, hid-tmff2 vermagic OK, rules present"
+
+            # ntsync autoload drop-in must be present in EVERY tag (inert on
+            # kernels < 6.14, i.e. the el<N> 6.12 stock/rt kernels).
+            [ -f /usr/lib/modules-load.d/ntsync.conf ] \
+              || { echo "MISSING ntsync.conf"; exit 1; }
+            grep -qx ntsync /usr/lib/modules-load.d/ntsync.conf \
+              || { echo "ntsync.conf does not request ntsync"; exit 1; }
+
+            # ZFS: where required (stock keeps base kmod; hwe is latest-Fedora
+            # which stable OpenZFS supports), zfs.ko must exist for THIS kernel
+            # with a matching vermagic and the zfs CLI must be present. Where not
+            # required (rt / vanilla-mainline) ZFS is feasibility-gated -- just
+            # report whether it built.
+            zko=$(find "/usr/lib/modules/${KVER}" -name "zfs.ko*" 2>/dev/null | head -1)
+            if [ -n "$zko" ]; then
+              zvm=$(modinfo -F vermagic "$zko" | awk "{print \$1}")
+              [ "$zvm" = "$KVER" ] || { echo "ZFS vermagic $zvm != kernel $KVER"; exit 1; }
+              command -v zfs >/dev/null || { echo "zfs.ko present but zfs CLI missing"; exit 1; }
+              echo "ZFS present for ${FLAVOR}: $(rpm -q --qf "%{NAME}-%{VERSION}" kmod-zfs 2>/dev/null || basename "$zko"), vermagic OK"
+            else
+              if [ "$ZFS_REQUIRE" = "1" ]; then
+                echo "ZFS REQUIRED for ${FLAVOR} but no zfs.ko found for ${KVER}"; exit 1
+              fi
+              echo "ZFS absent for ${FLAVOR} (feasibility-gated; zfs_require=0)"
+            fi
+
+            echo "Verified ${FLAVOR}: kernel ${KVER}, perf OK, hid-tmff2 vermagic OK, ntsync drop-in OK, rules present"
           '
 
       # --- Push (skipped on pull_request) ------------------------------------

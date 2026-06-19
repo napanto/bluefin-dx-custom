@@ -2,42 +2,46 @@
 #
 # kernel.sh -- per-variant kernel + kernel-coupled-userspace handling.
 #
-# Runs FIRST in the build, before common.sh and hid-tmff2.sh, so that by the
-# time the FFB kmod is built the FINAL kernel and its matching kernel-devel are
-# already in place at /usr/src/kernels/<kver>.
+# Runs FIRST in the build, before common.sh, zfs.sh and hid-tmff2.sh, so that by
+# the time ZFS + the FFB kmod are built the FINAL kernel and its matching
+# kernel-devel are already in place at /usr/src/kernels/<kver>.
 #
 # Dispatches on $KERNEL_FLAVOR (passed as ARG -> ENV from the Containerfile):
 #
-#   stock       el10 base kernel, untouched. el10 kernel + el10 userspace
+#   stock       el<N> base kernel, untouched. el<N> kernel + el<N> userspace
 #               already match, so the perf/kernel-tools swap is SKIPPED.
-#               (base ships kmod-zfs matching this kernel -> zfs kept.)
+#               (base ships kmod-zfs matching this kernel -> zfs KEPT as-is.)
 #
-#   hwe         the existing fc43 HWE bug-fix: swap the el10 6.12.0-228
-#               perf/python3-perf/kernel-tools/kernel-tools-libs/libperf for the
-#               EXACT fc43 NEVRA matching the grafted HWE kernel (from Koji) +
-#               pin fc43 llvm-libs/llvm-filesystem + bump kernel-headers.
-#               (base ships kmod-zfs matching this kernel -> zfs kept.)
+#   hwe         SWAP the inherited upstream HWE kernel (fcXX) for the CURRENT
+#               LATEST-STABLE-Fedora kernel (fc<latest>, detected dynamically).
+#               Erase the inherited kernel, install the fc<latest> kernel set +
+#               -devel from Koji, and align perf/python3-perf/kernel-tools/
+#               kernel-tools-libs/libperf/kernel-headers (+ the llvm-libs pin in
+#               kernel_post) to that SAME fc<latest> NEVRA. versionlock, regen
+#               initramfs. zfs is REBUILT from source by zfs.sh (the base's
+#               kmod-zfs no longer matches the swapped kernel).
 #
-#   rt-el10     official CentOS Stream 10 kernel-rt (el10-versioned). Install
+#   rt-el10     official CentOS Stream <N> kernel-rt (el<N>-versioned). Install
 #               kernel-rt + -core + -modules* + -devel, erase the stock kernel,
-#               versionlock. el10 userspace still matches (el10 kernel version)
-#               so NO perf/kernel-tools swap. zfs DROPPED (kmod-zfs won't match).
+#               versionlock. el<N> userspace still matches so NO perf swap. zfs
+#               is REBUILT from source by zfs.sh against the RT kernel.
 #
-#   vanilla     latest @kernel-vanilla/stable `kernel` (e.g. 7.1.0-*.vanilla.fc43).
+#   vanilla     latest @kernel-vanilla/stable `kernel` (e.g. 7.1.x.vanilla.fc44).
 #               Erase base kernel, install vanilla kernel + -devel, and REALIGN
 #               perf/kernel-tools/libperf/python3-perf/kernel-headers to that
-#               same vanilla NEVRA (the COPR ships matching userspace). This
-#               REPLACES the fc43 bug-fix. zfs DROPPED.
+#               same vanilla NEVRA (the COPR ships matching userspace). zfs is
+#               REBUILT from source by zfs.sh (if a supporting OpenZFS ref exists).
 #
-#   vanilla-rt  same as vanilla but the COPR `kernel-rt`. zfs DROPPED.
+#   vanilla-rt  same as vanilla but the COPR `kernel-rt`.
 #
-# ZFS policy: for any flavor that SWAPS the kernel (rt-el10/vanilla/vanilla-rt)
-# the base's kmod-zfs no longer matches, so we remove the zfs packages (root is
-# LVM, boots fine) and regenerate the initramfs WITH lvm/storage support for the
-# new kernel. stock/hwe keep zfs (their kernel matches the base kmod-zfs).
+# ZFS policy: kernel.sh only DROPS the base's now-mismatched kmod-zfs for the
+# kernel-swapped flavors (so build_files/zfs.sh can rebuild a matching one). The
+# initramfs is regenerated WITH lvm/storage support for the new kernel (root is
+# LVM, so it boots regardless). stock leaves the base kmod-zfs in place untouched.
 #
-# Never hardcodes a kernel version: hwe derives the exact fc43 NEVRA, vanilla*
-# target the COPR's latest (it auto-prunes), rt-el10 takes the latest el10 RT.
+# Never hardcodes a kernel/el/fedora version: el<N> comes from el_version(), the
+# Fedora-latest release from latest_fedora(), the hwe kernel NEVRA from Koji,
+# vanilla* from the COPR's latest, rt-el10 from the latest el<N> RT.
 
 set -euxo pipefail
 
@@ -47,17 +51,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 FLAVOR="${KERNEL_FLAVOR:?KERNEL_FLAVOR must be set}"
 ARCH="$(arch)"
+EL="$(el_version)" || { echo "FATAL: cannot derive el version"; exit 1; }
+STREAM="$(centos_stream_token)" || { echo "FATAL: cannot derive centos-stream token"; exit 1; }
 
-echo "=== kernel.sh: flavor=${FLAVOR} arch=${ARCH} ==="
+echo "=== kernel.sh: flavor=${FLAVOR} arch=${ARCH} el=${EL} stream=${STREAM} ==="
 
 # ---------------------------------------------------------------------------
-# Shared helper: drop zfs for kernel-swapped variants.
+# Shared helper: drop the base's now-mismatched kmod-zfs for kernel-swapped
+# variants, so build_files/zfs.sh can install a freshly-built matching one.
 # The base ships kmod-zfs built against ITS kernel; once we swap the kernel that
-# kmod can't load. Root is LVM so removing zfs is safe. We also remove the zfs
-# userland/dracut bits so the initramfs doesn't try to pull zfs in.
+# kmod can't load. Root is LVM so removing it is safe. We also remove the zfs
+# userland so zfs.sh installs a self-consistent matching set (kmod + userspace).
 # ---------------------------------------------------------------------------
 drop_zfs() {
-    echo "--- dropping zfs (kernel swapped; base kmod-zfs no longer matches) ---"
+    echo "--- dropping base kmod-zfs (kernel swapped; will be rebuilt by zfs.sh) ---"
     local zfs_pkgs
     zfs_pkgs="$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -E '^(kmod-zfs|zfs|libzfs|libzpool|libnvpair|libuutil|python3-pyzfs|zfs-dracut)' || true)"
     if [ -n "${zfs_pkgs}" ]; then
@@ -66,7 +73,7 @@ drop_zfs() {
     fi
     # Drop any zfs dracut module config so initramfs regen below skips zfs.
     rm -f /usr/lib/dracut/dracut.conf.d/*zfs* /etc/dracut.conf.d/*zfs* 2>/dev/null || true
-    echo "--- zfs removed ---"
+    echo "--- base zfs removed (rebuild deferred to zfs.sh) ---"
 }
 
 # ---------------------------------------------------------------------------
@@ -95,24 +102,24 @@ regen_initramfs() {
 # FLAVOR: stock -- el10 base kernel, no swap.
 # ===========================================================================
 flavor_stock() {
-    echo "--- flavor stock: el10 kernel; install matching el10 userspace; no swap ---"
+    echo "--- flavor stock: el${EL} kernel; install matching el${EL} userspace; no swap ---"
     local kver
     kver="$(kver_vr)"
-    # Sanity: this base really is el10 (the swap MUST stay skipped here).
+    # Sanity: this base really is el<N> (the swap MUST stay skipped here).
     case "${kver}" in
-        *.el10*) : ;;
-        *) echo "FATAL: stock expects an el10 kernel, got ${kver}"; exit 1 ;;
+        *.el${EL}*) : ;;
+        *) echo "FATAL: stock expects an el${EL} kernel, got ${kver}"; exit 1 ;;
     esac
-    # Install the el10 perf/kernel-tools/... at the kernel's EXACT NEVRA (the base
-    # ships the kernel but not perf). el10 perf links the el10 llvm already in the
-    # base, so it runs as-is -- NO fc43 swap (that is the whole point of stock).
+    # Install the el<N> perf/kernel-tools/... at the kernel's EXACT NEVRA (the base
+    # ships the kernel but not perf). el<N> perf links the el<N> llvm already in the
+    # base, so it runs as-is -- NO Fedora swap (that is the whole point of stock).
     dnf -y install --setopt=install_weak_deps=False \
         "perf-${kver}" "python3-perf-${kver}" \
         "kernel-tools-${kver}" "kernel-tools-libs-${kver}" "libperf-${kver}" \
         "kernel-headers-${kver}" \
         || dnf -y install --setopt=install_weak_deps=False \
              perf python3-perf kernel-tools kernel-tools-libs libperf kernel-headers
-    # Make sure kernel-devel for the running kernel is present so hid-tmff2 can
+    # Make sure kernel-devel for the running kernel is present so hid-tmff2/zfs can
     # build against it (the base does not always layer it in).
     if [ ! -d "/usr/src/kernels/$(kver_full)" ]; then
         dnf -y install --setopt=install_weak_deps=False "kernel-devel-${kver}" \
@@ -120,97 +127,154 @@ flavor_stock() {
     fi
     test -d "/usr/src/kernels/$(kver_full)" \
         || { echo "FATAL: kernel-devel tree for $(kver_full) missing"; exit 1; }
-    echo "stock OK: kernel ${kver}, el10 perf installed (no swap), zfs kept"
+    echo "stock OK: kernel ${kver}, el${EL} perf installed (no swap), base zfs kept"
 }
 
 # ===========================================================================
-# FLAVOR: hwe -- the existing fc43 bug-fix, behavior-identical to the old image.
+# FLAVOR: hwe -- SWAP the inherited upstream HWE kernel for the CURRENT
+# latest-stable Fedora kernel (fc<latest>), and align the kernel-coupled
+# userspace to that same fc<latest> NEVRA.
+#
+# Upstream's bluefin-dx:lts-hwe grafts a Fedora kernel onto the el<N> base but
+# pins it to an OLDER Fedora release (fc43 / 6.19 as of writing). We want the
+# LATEST stable Fedora kernel (fc44 / 7.0.x and onward), detected dynamically --
+# never hardcoded. So unlike the old "graft" bug-fix, we actually replace the
+# kernel itself: erase the inherited Fedora kernel, install the fc<latest> kernel
+# set + -devel from Koji, versionlock, and regenerate the initramfs.
 # ===========================================================================
 flavor_hwe() {
-    echo "--- flavor hwe: fc43 perf/kernel-tools bug-fix ---"
-    local KVER KVER_V KVER_R WORK KOJI FED got v f KH_RPM KH_V
-    KVER="$(rpm -q --qf '%{VERSION}-%{RELEASE}' kernel-core)"
-    KVER_V="$(rpm -q --qf '%{VERSION}' kernel-core)"
-    KVER_R="$(rpm -q --qf '%{RELEASE}' kernel-core)"
-    echo "Bug-fix: aligning perf/kernel-tools to kernel NEVRA ${KVER} (${ARCH})"
-    test "${KVER_R##*.}" = "fc43" \
-        || { echo "FATAL: kernel is not fc43 (${KVER}); review the bug-fix pin before continuing"; exit 1; }
+    local FREL OLD_KVER NEW_V NEW_R NEW_KVER WORK KOJI got v f KH_RPM KH_V NEW_FULL
+    FREL="$(latest_fedora)" || { echo "FATAL: cannot detect latest stable Fedora release"; exit 1; }
+    echo "--- flavor hwe: swap inherited HWE kernel -> latest Fedora (fc${FREL}) ---"
 
+    OLD_KVER="$(rpm -q --qf '%{VERSION}-%{RELEASE}' kernel-core 2>/dev/null || true)"
+    echo "inherited HWE kernel: ${OLD_KVER}"
+
+    # Resolve the highest fc<latest> kernel NEVRA on Koji (e.g. "7.0.12 201.fc44").
+    local NEW_VR
+    NEW_VR="$(koji_latest_fedora_kernel_vr "${FREL}")" \
+        || { echo "FATAL: cannot resolve latest fc${FREL} kernel from Koji"; exit 1; }
+    NEW_V="${NEW_VR%% *}"; NEW_R="${NEW_VR##* }"
+    [ -n "${NEW_V}" ] && [ -n "${NEW_R}" ] && [ "${NEW_V}" != "${NEW_R}" ] \
+        || { echo "FATAL: bad kernel V-R from Koji: '${NEW_VR}'"; exit 1; }
+    NEW_KVER="${NEW_V}-${NEW_R}"
+    test "${NEW_R##*.}" = "fc${FREL}" \
+        || { echo "FATAL: resolved kernel ${NEW_KVER} is not tagged fc${FREL}"; exit 1; }
+    echo "target latest-Fedora kernel: ${NEW_KVER} (${ARCH})"
+
+    # If we already happen to be on the target (unlikely -- upstream pins older),
+    # there's nothing to swap; but still proceed through the userspace align path.
     WORK="$(mktemp -d)"; cd "${WORK}"
-    KOJI="https://kojipkgs.fedoraproject.org/packages/kernel/${KVER_V}/${KVER_R}/${ARCH}"
-    # Fetch the EXACT-NEVRA kernel-coupled RPMs from Koji.
-    for pkg in perf python3-perf kernel-tools kernel-tools-libs libperf; do
-        f="${pkg}-${KVER}.${ARCH}.rpm"
+    KOJI="https://kojipkgs.fedoraproject.org/packages/kernel/${NEW_V}/${NEW_R}/${ARCH}"
+
+    # Fetch the fc<latest> KERNEL set + the kernel-coupled userspace at the EXACT
+    # NEVRA from Koji. kernel-devel-matched/modules-extra-matched are pulled too so
+    # the devel + module trees are complete for the source kmod builds (zfs, FFB).
+    local KPKGS="kernel kernel-core kernel-modules kernel-modules-core kernel-modules-extra kernel-devel kernel-devel-matched"
+    local UPKGS="perf python3-perf kernel-tools kernel-tools-libs libperf"
+    for pkg in ${KPKGS} ${UPKGS}; do
+        f="${pkg}-${NEW_KVER}.${ARCH}.rpm"
         echo "Fetching ${KOJI}/${f}"
         curl -fsSL --retry 3 -o "${f}" "${KOJI}/${f}" \
-            || { echo "FATAL: cannot fetch ${pkg}-${KVER} from Koji (${KOJI}/${f})"; exit 1; }
+            || { echo "FATAL: cannot fetch ${pkg}-${NEW_KVER} from Koji (${KOJI}/${f})"; exit 1; }
         got="$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "${f}")"
-        test "${got}" = "${KVER}" \
-            || { echo "FATAL: ${pkg} NEVRA mismatch: got ${got}, want ${KVER}"; exit 1; }
+        test "${got}" = "${NEW_KVER}" \
+            || { echo "FATAL: ${pkg} NEVRA mismatch: got ${got}, want ${NEW_KVER}"; exit 1; }
     done
 
-    # kernel-headers: pin to the kernel's VERSION LINE (e.g. 6.19.x), fetched
-    # from Koji. It is a separate SRPM not present at the kernel's NEVRA path, and
-    # the fc43 release/updates repos only carry GA + latest-update (which may be a
-    # DIFFERENT line, e.g. 7.0.x) -- so we must NOT 'dnf download' the latest.
-    KH_RPM="$(fetch_kernel_pinned_headers_fc43 "${KVER_V}")" \
+    # kernel-headers: pin to the kernel's VERSION LINE (e.g. 7.0.x) on fc<latest>.
+    KH_RPM="$(fetch_kernel_pinned_headers "${NEW_V}" "${FREL}")" \
         || { echo "FATAL: cannot fetch kernel-pinned kernel-headers"; exit 1; }
 
     # libpfm is the only resolvable dep perf needs (perf needs libpfm.so.4).
     dnf -y install --setopt=install_weak_deps=False libpfm
 
-    # --force-swap the kernel-coupled fc43 RPMs + the pinned kernel-headers.
-    # Their only unmet el10 "dep" is the cosmetic filesystem(unmerged-sbin-symlinks)
-    # (el10 is merged-usr, so physically satisfied); --force lets kernel-headers
-    # move across the el10->fc43 line.
+    # ERASE the inherited Fedora kernel packages so the fc<latest> set installs
+    # cleanly with no NEVR collision. Match any Fedora-tagged kernel pkg (.fcNN),
+    # exclude the target NEVRA. rpm -e --nodeps so dnf's resolver can't cascade.
+    local old_kernel
+    old_kernel="$(rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' \
+        | grep -E '^kernel(-core|-modules|-modules-core|-modules-extra|-devel|-devel-matched|-uki-virt)?-[0-9]' \
+        | grep -E '\.fc[0-9]+' | grep -v -- "-${NEW_KVER}\." || true)"
+    if [ -n "${old_kernel}" ]; then
+        echo "erasing inherited Fedora kernel pkgs:"; printf '  %s\n' ${old_kernel}
+        # shellcheck disable=SC2086
+        rpm -e --nodeps ${old_kernel} || true
+    fi
+
+    # Install the fc<latest> KERNEL set via dnf from local files (clean deps).
+    # --allowerasing so any straggler from the old kernel gets cleared.
+    # shellcheck disable=SC2086
+    dnf -y install --setopt=install_weak_deps=False --allowerasing \
+        $(for p in ${KPKGS}; do printf './%s-%s.%s.rpm ' "$p" "${NEW_KVER}" "${ARCH}"; done) \
+        || { echo "FATAL: fc${FREL} kernel install failed"; exit 1; }
+
+    # --force-swap the kernel-coupled fc<latest> RPMs + the pinned kernel-headers.
+    # Their only unmet el<N> "dep" is the cosmetic filesystem(unmerged-sbin-symlinks)
+    # (el<N> is merged-usr, so physically satisfied); --force lets kernel-headers
+    # move across the el->fc line.
     #
-    # NOTE: the fc43 llvm-libs swap (which makes perf actually RUN -- it links
-    # libLLVM.so.21.1 with the LLVM_21.1 XCore symbols el10 omits) is DEFERRED to
-    # kernel_post.sh, which runs AFTER common.sh. common.sh installs bcc, which
-    # drags in el10 clang-libs + llvm-libs; doing the llvm swap last (erasing the
-    # el10 clang-libs) is exactly how the original single-image build behaved.
-    # perf is installed-but-not-runnable until then; nothing invokes it meanwhile.
+    # NOTE: the fc<latest> llvm-libs swap (which makes perf actually RUN -- it links
+    # the Fedora libLLVM symbol set el<N> omits) is DEFERRED to kernel_post.sh,
+    # which runs AFTER common.sh installs bcc/el<N>-llvm. perf is installed-but-not
+    # -runnable until then; nothing invokes it meanwhile.
     rpm -Uvh --nodeps --force \
-        ./perf-${KVER}.${ARCH}.rpm \
-        ./python3-perf-${KVER}.${ARCH}.rpm \
-        ./libperf-${KVER}.${ARCH}.rpm \
-        ./kernel-tools-${KVER}.${ARCH}.rpm \
-        ./kernel-tools-libs-${KVER}.${ARCH}.rpm \
+        ./perf-${NEW_KVER}.${ARCH}.rpm \
+        ./python3-perf-${NEW_KVER}.${ARCH}.rpm \
+        ./libperf-${NEW_KVER}.${ARCH}.rpm \
+        ./kernel-tools-${NEW_KVER}.${ARCH}.rpm \
+        ./kernel-tools-libs-${NEW_KVER}.${ARCH}.rpm \
         "./${KH_RPM}"
 
     # Verify the kernel-coupled NEVRA swap took (fail loudly otherwise).
     for p in perf python3-perf kernel-tools kernel-tools-libs libperf; do
         v="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$p")"
-        test "${v}" = "${KVER}" \
-            || { echo "FATAL: ${p} is ${v}, expected ${KVER} after fix"; exit 1; }
+        test "${v}" = "${NEW_KVER}" \
+            || { echo "FATAL: ${p} is ${v}, expected ${NEW_KVER} after swap"; exit 1; }
     done
-    # kernel-headers must be on the kernel's version line (e.g. 6.19.x), NOT ahead.
+    # kernel-headers must be on the kernel's version line (e.g. 7.0.x), NOT ahead.
     KH_V="$(rpm -q --qf '%{VERSION}' kernel-headers)"
-    test "$(printf '%s' "${KH_V}" | cut -d. -f1-2)" = "$(printf '%s' "${KVER_V}" | cut -d. -f1-2)" \
-        || { echo "FATAL: kernel-headers ${KH_V} not on kernel line ${KVER_V}"; exit 1; }
-    echo "hwe NEVRA swap OK: perf/kernel-tools=${KVER}, kernel-headers pinned to ${KH_V} (llvm swap deferred to kernel_post)"
+    test "$(printf '%s' "${KH_V}" | cut -d. -f1-2)" = "$(printf '%s' "${NEW_V}" | cut -d. -f1-2)" \
+        || { echo "FATAL: kernel-headers ${KH_V} not on kernel line ${NEW_V}"; exit 1; }
+    echo "hwe swap OK: kernel ${NEW_KVER}, perf/kernel-tools=${NEW_KVER}, kernel-headers=${KH_V} (llvm swap deferred to kernel_post)"
 
     cd /; rm -rf "${WORK}"
 
-    # kernel-devel for the HWE kernel must exist for hid-tmff2.
-    test -d "/usr/src/kernels/$(kver_full)" \
-        || { echo "FATAL: kernel-devel tree for $(kver_full) missing"; exit 1; }
-    echo "hwe OK: kernel ${KVER}, fc43 perf/kernel-tools/headers aligned, zfs kept"
+    # The new kernel is now the only one; derive its uname-style id.
+    NEW_FULL="$(kver_full)"
+    echo "hwe kernel installed: ${NEW_FULL}"
+
+    # versionlock so nothing drifts the swapped kernel within this build.
+    if ensure_versionlock; then
+        dnf versionlock add 'kernel' 'kernel-core' 'kernel-modules*' 'kernel-devel*' \
+            'perf' 'python3-perf' 'kernel-tools*' 'libperf' 'kernel-headers' || true
+    fi
+
+    # kernel-devel for the new kernel must exist for zfs.sh + hid-tmff2.
+    test -d "/usr/src/kernels/${NEW_FULL}" \
+        || { echo "FATAL: kernel-devel tree /usr/src/kernels/${NEW_FULL} missing"; exit 1; }
+
+    # The base's kmod-zfs was built for the OLD (inherited) Fedora kernel; drop it
+    # and regenerate the initramfs for the new kernel. zfs.sh rebuilds a matching
+    # zfs against ${NEW_FULL} afterwards.
+    drop_zfs
+    regen_initramfs "${NEW_FULL}"
+    echo "hwe OK: kernel ${NEW_KVER}, fc${FREL} perf/kernel-tools/headers aligned, zfs to be rebuilt"
 }
 
 # ===========================================================================
 # FLAVOR: rt-el10 -- official CentOS Stream 10 kernel-rt.
 # ===========================================================================
 flavor_rt_el10() {
-    echo "--- flavor rt-el10: CentOS Stream 10 kernel-rt ---"
-    # CentOS Stream 10 ships the RT kernel in its own RT/ repo. The base image
+    echo "--- flavor rt-el10: CentOS Stream ${EL} kernel-rt ---"
+    # CentOS Stream <N> ships the RT kernel in its own RT/ repo. The base image
     # may not have it enabled; add it (gpgcheck off -- same trust model as the
-    # rest of this image's external pulls).
+    # rest of this image's external pulls). URL follows the base's el version.
     local MIRROR
-    MIRROR="https://mirror.stream.centos.org/10-stream/RT/${ARCH}/os/"
+    MIRROR="https://mirror.stream.centos.org/${STREAM}/RT/${ARCH}/os/"
     cat > /etc/yum.repos.d/_centos-rt.repo <<EOF
 [centos-rt]
-name=CentOS Stream 10 - RT
+name=CentOS Stream ${EL} - RT
 baseurl=${MIRROR}
 enabled=1
 gpgcheck=0
@@ -218,7 +282,7 @@ EOF
 
     # Confirm the repo actually offers kernel-rt before touching the stock kernel.
     dnf -y --disablerepo='*' --enablerepo='centos-rt' list available kernel-rt \
-        || { echo "FATAL: CentOS Stream 10 kernel-rt not available at ${MIRROR}"; exit 1; }
+        || { echo "FATAL: CentOS Stream ${EL} kernel-rt not available at ${MIRROR}"; exit 1; }
 
     # Install the RT kernel set, erasing the stock kernel in the same transaction.
     dnf -y install --setopt=install_weak_deps=False --allowerasing \
@@ -248,15 +312,15 @@ EOF
     RTKVER_FULL="$(kver_full)"
     echo "RT kernel: ${RTKVER_FULL} (rpm V-R: ${RTKVER})"
     case "${RTKVER}" in
-        *.el10*) : ;;
-        *) echo "FATAL: rt-el10 expects an el10 kernel-rt, got ${RTKVER}"; exit 1 ;;
+        *.el${EL}*) : ;;
+        *) echo "FATAL: rt-el10 expects an el${EL} kernel-rt, got ${RTKVER}"; exit 1 ;;
     esac
 
-    # el10 kernel-rt is el10-versioned, so el10 userspace perf/kernel-tools match
-    # -- NO fc43 swap. Install the el10 perf at the RT kernel's NEVRA (the regular
-    # `perf` SRPM is the same 6.12.0-NNN line as kernel-rt). el10 perf links the
-    # el10 llvm already present, so it runs as-is. Fall back to whatever el10 perf
-    # resolves if the exact NEVRA isn't carried.
+    # el<N> kernel-rt is el<N>-versioned, so el<N> userspace perf/kernel-tools match
+    # -- NO Fedora swap. Install the el<N> perf at the RT kernel's NEVRA (the regular
+    # `perf` SRPM is the same line as kernel-rt). el<N> perf links the el<N> llvm
+    # already present, so it runs as-is. Fall back to whatever el<N> perf resolves
+    # if the exact NEVRA isn't carried.
     dnf -y install --setopt=install_weak_deps=False --enablerepo='centos-rt' \
         "perf-${RTKVER}" "python3-perf-${RTKVER}" \
         "kernel-tools-${RTKVER}" "kernel-tools-libs-${RTKVER}" "libperf-${RTKVER}" \
@@ -276,7 +340,7 @@ EOF
     drop_zfs
     regen_initramfs "${RTKVER_FULL}"
     rm -f /etc/yum.repos.d/_centos-rt.repo
-    echo "rt-el10 OK: kernel-rt ${RTKVER}, el10 userspace matched, zfs dropped"
+    echo "rt-el10 OK: kernel-rt ${RTKVER}, el${EL} userspace matched, zfs to be rebuilt"
 }
 
 # ===========================================================================
@@ -287,27 +351,33 @@ flavor_vanilla_common() {
     local KPKG="$1"   # kernel | kernel-rt
     echo "--- flavor vanilla (${KPKG}): @kernel-vanilla/stable ---"
 
-    # Enable the vanilla COPR. The base is el10 userspace, but this COPR only
-    # builds for fedora-* chroots (no centos-stream-10), so `dnf copr enable`
+    # Enable the vanilla COPR. The base is el<N> userspace, but this COPR only
+    # builds for fedora-* chroots (no centos-stream-N), so `dnf copr enable`
     # WITHOUT a chroot just prints the chroot list and writes nothing. We pin the
-    # explicit fedora-43-x86_64 chroot, then rewrite $releasever in the baseurl
-    # (el10's $releasever is "10" -> fedora-10-... which 404s) to a literal 43.
-    local CHROOT VREPO
-    CHROOT="fedora-43-${ARCH}"
+    # explicit fedora-<latest>-<arch> chroot (detected, never hardcoded), then
+    # rewrite $releasever in the baseurl (el<N>'s $releasever is "N" ->
+    # fedora-N-... which 404s) to the detected Fedora release.
+    local FREL CHROOT VREPO
+    FREL="$(latest_fedora)" || { echo "FATAL: cannot detect latest stable Fedora release"; exit 1; }
+    CHROOT="fedora-${FREL}-${ARCH}"
+    # The COPR may lag the freshest Fedora GA by a day; if the chroot enable can't
+    # find packages later, the repoquery below FATALs -- but try latest first, then
+    # step down once, so a brand-new GA doesn't break the build.
     dnf -y copr enable '@kernel-vanilla/stable' "${CHROOT}" \
+        || dnf -y copr enable '@kernel-vanilla/stable' "fedora-$((FREL - 1))-${ARCH}" \
         || { echo "FATAL: cannot enable @kernel-vanilla/stable (${CHROOT})"; exit 1; }
     VREPO="$(ls /etc/yum.repos.d/_copr*group_kernel-vanilla*stable*.repo 2>/dev/null | head -1)"
     [ -n "${VREPO}" ] || { echo "FATAL: vanilla COPR repo file not written"; exit 1; }
-    sed -i "s|fedora-\$releasever-|fedora-43-|g" "${VREPO}"
+    sed -i "s|fedora-\$releasever-|fedora-${FREL}-|g" "${VREPO}"
 
     # The vanilla kernel-rt package requires `realtime-setup` (+ pulls tuna), which
-    # only the CentOS Stream 10 RT repo provides -- enable it for the rt case so
+    # only the CentOS Stream <N> RT repo provides -- enable it for the rt case so
     # the kernel install resolves that runtime dep.
     if [ "${KPKG}" = "kernel-rt" ]; then
         cat > /etc/yum.repos.d/_centos-rt.repo <<EOF
 [centos-rt]
-name=CentOS Stream 10 - RT
-baseurl=https://mirror.stream.centos.org/10-stream/RT/${ARCH}/os/
+name=CentOS Stream ${EL} - RT
+baseurl=https://mirror.stream.centos.org/${STREAM}/RT/${ARCH}/os/
 enabled=1
 gpgcheck=0
 EOF
@@ -341,13 +411,13 @@ EOF
         "libperf-${VKVER}" "kernel-headers-${VKVER}" \
         || { echo "FATAL: cannot download vanilla ${KPKG} ${VKVER} RPMs"; exit 1; }
 
-    # Erase the stock el10 kernel packages FIRST (so the local kernel install has
-    # no NEVR collision). Match by .el10 release, exclude vanilla. rpm -e --nodeps
+    # Erase the stock el<N> kernel packages FIRST (so the local kernel install has
+    # no NEVR collision). Match by .el<N> release, exclude vanilla. rpm -e --nodeps
     # (NOT dnf remove) so dnf's resolver can't cascade-remove anything else.
     local stock_kernel
     stock_kernel="$(rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' \
         | grep -E '^kernel(-core|-modules|-modules-core|-modules-extra|-devel|-devel-matched|-uki-virt)?-[0-9]' \
-        | grep -vi vanilla | grep '\.el10' || true)"
+        | grep -vi vanilla | grep "\.el${EL}" || true)"
     if [ -n "${stock_kernel}" ]; then
         # shellcheck disable=SC2086
         rpm -e --nodeps ${stock_kernel} || true
@@ -363,12 +433,25 @@ EOF
         ./${KPKG}-devel-${VKVER}.${ARCH}.rpm \
         || { echo "FATAL: vanilla kernel install failed"; exit 1; }
 
-    # Resolvable runtime deps the fc43-built vanilla perf needs, ALL satisfiable
-    # from el10 (no fc43 python/cascade): libpfm.so.4 (libpfm),
-    # libpython3.14.so.1.0 (el10 python3.14-libs -- parallel-installs alongside the
-    # system 3.12, no cascade), libcapstone.so.5 (capstone). The remaining dep,
-    # libLLVM.so.21.1(LLVM_21.1), is swapped to fc43 in kernel_post.sh.
-    dnf -y install --setopt=install_weak_deps=False libpfm python3.14-libs capstone
+    # Resolvable runtime deps the Fedora-built vanilla perf needs, ALL satisfiable
+    # from el<N> (no Fedora python/cascade): libpfm.so.4 (libpfm), libcapstone.so.5
+    # (capstone), and libpython3.N.so.1.0 -- the python minor perf was built
+    # against (parallel-installs alongside the system python, no cascade). We
+    # DERIVE the python minor from perf's own ELF NEEDED so it tracks whatever the
+    # current Fedora ships (3.14, 3.15, ...) instead of hardcoding it. The
+    # remaining dep, the Fedora libLLVM symbol set, is swapped in kernel_post.sh.
+    local PYSO PYPKG
+    PYSO="$(rpm -qp --requires "./perf-${VKVER}.${ARCH}.rpm" 2>/dev/null \
+            | grep -oE 'libpython3\.[0-9]+\.so' | head -1)"
+    if [ -n "${PYSO}" ]; then
+        # libpython3.14.so -> python3.14-libs
+        PYPKG="python$(printf '%s' "${PYSO}" | grep -oE '3\.[0-9]+')-libs"
+    else
+        PYPKG=""
+    fi
+    # shellcheck disable=SC2086
+    dnf -y install --setopt=install_weak_deps=False libpfm capstone ${PYPKG} \
+        || dnf -y install --setopt=install_weak_deps=False libpfm capstone || true
 
     # Realign the kernel-coupled userspace to the vanilla NEVR via rpm -Uvh
     # --nodeps --force: like the fc43 hwe RPMs, the vanilla kernel-tools carry the
@@ -416,7 +499,7 @@ EOF
 
     dnf -y copr disable '@kernel-vanilla/stable' || true
     rm -f /etc/yum.repos.d/_centos-rt.repo
-    echo "vanilla(${KPKG}) OK: ${VKVER}, userspace realigned to vanilla, zfs dropped"
+    echo "vanilla(${KPKG}) OK: ${VKVER}, userspace realigned to vanilla, zfs to be rebuilt"
 }
 
 # ===========================================================================
