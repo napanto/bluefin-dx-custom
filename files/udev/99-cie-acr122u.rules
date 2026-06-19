@@ -1,0 +1,9 @@
+# ACS ACR122U (072f:2200) used as the CIE contactless smart-card reader.
+#
+# 1) Disable USB autosuspend. The reader has a 2s autosuspend delay and wedges
+#    on resume (pcscd/CCID then fails init with "Invalid frame detected" /
+#    LIBUSB_ERROR_TIMEOUT). Keeping it powered on avoids the stuck state.
+# 2) TAG+="uaccess": grant the active local user direct access to the USB node so
+#    a userspace USBDEVFS_RESET (cie-usbreset) can recover the reader if it ever
+#    sticks, without needing root.
+ACTION=="add|bind", SUBSYSTEM=="usb", ATTR{idVendor}=="072f", ATTR{idProduct}=="2200", ATTR{power/control}="on", TAG+="uaccess"

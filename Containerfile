@@ -244,6 +244,15 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     dnf clean all
 
 # ============================================================================
+# ### UDEV: CIE ACR122U smart-card reader
+# ============================================================================
+# Ships the ACS ACR122U (072f:2200) udev rule in /usr/lib (image-owned, NOT
+# /etc): disables USB autosuspend (the reader wedges pcscd/CCID on resume) and
+# grants the local user uaccess so cie-usbreset can recover it without root.
+# Pairs with pcsc-lite-acsccid layered in PACKAGES.
+COPY files/udev/99-cie-acr122u.rules /usr/lib/udev/rules.d/99-cie-acr122u.rules
+
+# ============================================================================
 # ### FINALIZE
 # ============================================================================
 # Tidy up build-time logs so they don't ship in the image (quiets the
