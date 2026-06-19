@@ -194,7 +194,11 @@ modprobe --set-version "${KVER}" --show-depends zfs \
 # (falls back to the ZREF tag) rather than `rpm -q zfs`.
 command -v zfs >/dev/null \
     || { echo "FATAL: zfs userspace CLI missing after install"; zfs_giveup "zfs_cli_missing"; }
-ZVER="$(zfs version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+# NB: `zfs version` exits non-zero in a container (no /dev/zfs) and grep may not
+# match; with set -e + pipefail a failing command-substitution assignment would
+# abort the script -- so force the assignment to always succeed (|| true), then
+# fall back to the ZREF tag.
+ZVER="$( { zfs version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1; } || true)"
 [ -n "${ZVER}" ] || ZVER="${ZREF#zfs-}"
 
 zfs_status "result=built source=${ZREF} version=${ZVER} vermagic=${VM}"
