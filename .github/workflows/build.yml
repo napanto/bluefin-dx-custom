@@ -102,10 +102,16 @@ jobs:
           podman run --rm "${IMAGE_NAME}:${{ matrix.tag }}" bash -c '
             set -e
             FLAVOR="'"${{ matrix.flavor }}"'"
-            KVER=$(rpm -q --qf "%{VERSION}-%{RELEASE}.%{ARCH}" kernel-core 2>/dev/null \
-                   || rpm -q --qf "%{VERSION}-%{RELEASE}.%{ARCH}" kernel-rt-core)
-            KVR=${KVER%.*}
-            echo "kernel: ${KVER}"
+            # KVER = the real uname / module-dir name (rt carries a "+rt" suffix
+            # that rpm VERSION-RELEASE.ARCH does NOT encode); read it from the dir
+            # the hid-tmff2 kmod was installed under. KVR = rpm VERSION-RELEASE,
+            # used for the perf/kernel-tools NEVRA (those have no "+rt").
+            KVER=$(ls -d /usr/lib/modules/*/extra/hid-tmff2 2>/dev/null \
+                   | head -1 | sed -E "s#/usr/lib/modules/([^/]+)/.*#\1#")
+            [ -n "$KVER" ] || { echo "no hid-tmff2 module dir found"; exit 1; }
+            KVR=$(rpm -q --qf "%{VERSION}-%{RELEASE}" kernel-core 2>/dev/null \
+                  || rpm -q --qf "%{VERSION}-%{RELEASE}" kernel-rt-core)
+            echo "kernel uname: ${KVER}  (rpm V-R: ${KVR})"
             # perf must at least run.
             perf --version
             # hid-tmff2 vermagic must match the installed kernel.
