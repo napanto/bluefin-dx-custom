@@ -1,202 +1,250 @@
 # bluefin-dx-custom
 
-A personal [bootc](https://bootc-dev.github.io/bootc/) image built on top of
-**`ghcr.io/ublue-os/bluefin-dx:lts-hwe`** (Universal Blue Bluefin DX, LTS HWE
-variant). It does three things:
+Personal [bootc](https://bootc-dev.github.io/bootc/) images built on top of
+[Universal Blue **Bluefin DX**](https://github.com/ublue-os/bluefin). **One**
+Containerfile builds **five** variants from a single, centralized set of
+"additions" — the only thing that differs per variant is the base image and how
+the kernel (and the kernel-coupled userspace: `perf`, `kernel-tools`, …) is
+handled.
 
-1. **Layers a fixed set of packages** (smartcard driver, U2F PAM, wheel tools,
-   a profiling suite) — see the `### PACKAGES` block in the
-   [`Containerfile`](./Containerfile).
-2. **Fixes a kernel/userspace version-skew bug**: upstream grafts a Fedora 43
-   HWE kernel onto a CentOS Stream 10 (el10) base but leaves the
-   kernel-version-coupled tools (`perf`, `kernel-tools`, …) at the el10
-   `6.12.0-228` baseline. This image swaps them for the **exact `fc43` builds
-   that match the installed kernel** — see the `### BUG FIX` block.
-3. **Ships the `hid-tmff2` Thrustmaster T300RS force-feedback kmod** (built from
-   source against the in-image `kernel-devel` on every rebuild) plus its udev
-   rules — see the `### KERNEL MODULE: hid-tmff2` block.
+## The five variants
 
-The image is rebuilt **daily** by GitHub Actions (and on every push), so it
-keeps tracking upstream. Because the kernel version is re-derived at build time,
-the bug-fix follows the kernel automatically — nothing is hardcoded.
+| Tag | Base | Kernel | Kernel-coupled userspace | ZFS |
+| --- | --- | --- | --- | --- |
+| **`:lts`** | `ublue-os/bluefin-dx:lts` | stock **el10** kernel (unchanged) | el10 — already matches, **no swap** | **kept** |
+| **`:lts-rt`** | `ublue-os/bluefin-dx:lts` | CentOS Stream 10 **`kernel-rt`** (el10) | el10 — still matches, **no swap** | **dropped** |
+| **`:lts-hwe`** | `ublue-os/bluefin-dx:lts-hwe` | **Fedora 43 HWE** kernel | swapped to exact **`fc43`** NEVRA (the *bug-fix*) | **kept** |
+| **`:lts-vanilla`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel` (`*.vanilla.fc43`) | realigned to the **vanilla** NEVRA | **dropped** |
+| **`:lts-vanilla-rt`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel-rt` | realigned to the **vanilla** NEVRA | **dropped** |
 
-Final image ref: **`ghcr.io/napanto/bluefin-dx-custom:lts-hwe`**
-(date-stamped tags like `lts-hwe.YYYYMMDD` are also published for rollback.)
+All five share the **same additions** (see *What every variant adds* below); the
+kernel is the only axis of difference.
+
+> **`:lts-hwe` is the daily driver** and is byte-for-behavior identical to the
+> previous single-image build (same Koji bug-fix, same hid-tmff2, same rules).
+
+Images are rebuilt **nightly** by GitHub Actions (and on every push). Kernel
+versions are **never hardcoded** — they are derived at build time, so each
+rebuild tracks whatever the base / Koji / the COPR currently ships.
+
+Image refs: **`ghcr.io/napanto/bluefin-dx-custom:<tag>`** (plus date-stamped
+`:<tag>.YYYYMMDD` tags for rollback).
 
 ---
 
-## One-time switch (run on the host)
+## Rebase to one of these images (run on the host)
 
-### Step 0 (one-time): make the GHCR package public
+> **Prerequisite (one-time):** the GHCR package must be **public** so the host
+> can pull with no auth — set it once in the web UI (GitHub → profile → Packages
+> → `bluefin-dx-custom` → Package settings → Danger Zone → Change visibility →
+> Public). GitHub has no REST API for this. If you'd rather keep it private, see
+> *Fully-private alternative* at the bottom.
 
-So the host can `bootc`-pull with **no registry auth**, set the package public
-once (the CLI token used to set this up lacks `write:packages`, so do it in the
-web UI — it takes ~10 seconds and the repo stays private):
-
-> **github.com → your profile → Packages → `bluefin-dx-custom` → Package
-> settings → Danger Zone → Change visibility → Public.**
-
-(Note: GitHub has **no REST API** to change package visibility — `gh api … /visibility`
-returns 404 even with a `write:packages` token. The web UI is the only way.)
-
-If you'd rather not make the package public, use the **fully-private
-alternative** at the bottom of this README (host pull token in
-`/etc/ostree/auth.json`).
-
-### Step 1: switch the host
-
-Once the package is public, switch from the upstream image to this one with a
-single command:
+Pick a variant and switch:
 
 ```bash
+# the daily driver (fc43 HWE kernel, zfs kept)
 sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts-hwe
+
+# stock el10 kernel
+sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts
+
+# CentOS Stream 10 realtime kernel (latency, not gaming; zfs dropped)
+sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts-rt
+
+# latest vanilla mainline kernel (floats with the COPR; zfs dropped)
+sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts-vanilla
+
+# vanilla mainline realtime kernel (zfs dropped)
+sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts-vanilla-rt
 ```
 
-> This is an **unverified** pull (`ostree-unverified-registry`) by default,
-> matching how the host already tracks upstream. On bootc ≥1.15 the old
-> `--target-no-signature-verification` is a no-op and `--enforce-container-sigpolicy`
-> is its inverse — a bare boolean that *enables* signature enforcement. So do
-> **not** pass `--enforce-container-sigpolicy=false` (it errors: "unexpected
-> value 'false'"). The image is unsigned by default (see *Signing* below). Reboot
-> after the switch completes.
+Then **reboot**.
 
-To confirm the new origin after reboot:
+> On **bootc ≥ 1.15** do **not** pass `--enforce-container-sigpolicy=false` (it
+> errors: *"unexpected value 'false'"*) and the old
+> `--target-no-signature-verification` is a no-op. The pull is unverified by
+> default (`ostree-unverified-registry`), matching how the host already tracks
+> upstream. The images are unsigned (see *Signing*).
+
+Confirm after reboot:
 
 ```bash
-bootc status        # Booted image should be ghcr.io/napanto/bluefin-dx-custom:lts-hwe
-rpm -q perf kernel-core   # perf NEVRA should match kernel-core
+bootc status                 # Booted image == the variant you switched to
+rpm -q perf kernel-core      # (hwe/vanilla) perf NEVRA should match the kernel
+uname -r                     # the expected kernel flavor/version
 ```
 
-## Daily auto-update behavior
+### Pull a newer build of the **same** tag
 
-After the switch, your existing `bootc`/`uupd` auto-update simply pulls the
-**latest `:lts-hwe`** of *this* image instead of upstream. Each night:
-
-1. GitHub Actions rebuilds against the current upstream `bluefin-dx:lts-hwe`
-   (new kernel if upstream bumped it).
-2. The bug-fix re-derives `KVER` and pins the matching `fc43` perf/kernel-tools.
-3. The host's daily update pulls the new digest and stages it for next boot.
-
-No further action is needed once you've switched.
-
-To **manually** pull the latest build immediately (e.g. right after a push, without
-waiting for the nightly), use `sudo bootc upgrade` — **not** `bootc switch`, which
-only changes the image *ref* and is a no-op ("Image specification is unchanged")
-when the ref hasn't changed, so it won't fetch a newer digest.
-
-## Rollback
+`bootc switch` to the *same* ref is a no-op ("Image specification is unchanged").
+To fetch a newer nightly digest of the tag you're already on:
 
 ```bash
-sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts-hwe.YYYYMMDD   # pin a known-good date tag
-# or simply:
-sudo bootc rollback                                  # previous deployment
+sudo bootc upgrade
+```
+
+(Your existing `bootc`/`uupd` auto-update does this for you each night.)
+
+### Rollback
+
+```bash
+sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:<tag>.YYYYMMDD   # pin a date tag
+# or:
+sudo bootc rollback                                                   # previous deployment
 ```
 
 ---
 
-## Editing the image
+## Caveats per variant
 
-- **Packages:** edit the clearly-labeled `### PACKAGES` block in
-  `Containerfile`. `libseccomp` is present as a commented-out optional line.
-  `perf` is deliberately *not* in that block — it is installed by the bug-fix so
-  it matches the kernel; do not add it to the package block.
-- **Bug-fix:** the `### BUG FIX` step is self-contained. Comment out the whole
-  `RUN` to disable it. It **fails the build loudly** if the exact `fc43` RPMs
-  cannot be fetched, rather than silently shipping a mismatched `perf`.
-- **Thrustmaster kmod:** the `### KERNEL MODULE: hid-tmff2` step is
-  self-contained (two `COPY`s + one `RUN`). Comment it out to drop the FFB
-  driver. It builds the module from source against the in-image `kernel-devel`
-  and **fails the build loudly** if `vermagic` doesn't match the kernel. See the
-  dedicated section below.
-
-Test locally before pushing:
-
-```bash
-podman build -t bluefin-dx-custom:test .
-podman run --rm bluefin-dx-custom:test perf --version   # should match kernel-core
-```
+- **ZFS is dropped on the kernel-swapped variants** (`:lts-rt`, `:lts-vanilla`,
+  `:lts-vanilla-rt`). The base ships `kmod-zfs` built against *its own* kernel;
+  once we replace the kernel that module can't load, so the zfs packages are
+  removed and the initramfs is regenerated with **LVM/storage** support. Root is
+  LVM, so this is safe — but you lose ZFS on those tags. `:lts` and `:lts-hwe`
+  keep ZFS (their kernel matches the base's `kmod-zfs`).
+- **`:lts-vanilla` / `:lts-vanilla-rt` float.** They track the **latest** build
+  in the `@kernel-vanilla/stable` COPR, which auto-prunes to a single build —
+  there is no pinned version. A nightly rebuild may jump kernel versions. The
+  COPR ships matching `perf`/`kernel-tools`/`libperf`/`python3-perf`/`kernel-headers`
+  at the same NEVR, so userspace stays aligned. This **replaces** the fc43
+  bug-fix on these tags.
+- **`:lts-rt` / `:lts-vanilla-rt` are realtime kernels.** RT trades throughput
+  for determinism — they are for **low-latency** workloads (audio, control), not
+  gaming, where the stock or HWE kernel will perform better.
+- **`:lts-hwe` keeps the Koji bug-fix.** Upstream grafts an fc43 kernel onto the
+  el10 base but leaves the kernel-coupled tools at the el10 `6.12` baseline; this
+  image swaps them for the **exact fc43 NEVRA** matching the kernel (from Koji),
+  failing the build loudly if it can't. See *How the hwe bug-fix works* below.
 
 ---
 
-## How the bug-fix works (and its fragility)
+## What every variant adds (centralized in `build_files/`)
+
+The additions are kernel-independent and applied to **all five** variants:
+
+- **Packages** (`build_files/common.sh` → `### PACKAGES`):
+  `pcsc-lite-acsccid` (from COPR `acshk/acsccid`, enabled only during install
+  then disabled), `pam-u2f`, `linuxconsoletools`, a profiling/observability
+  suite (`sysprof bpftrace bcc bcc-tools trace-cmd numactl sysstat iproute
+  util-linux`), and `wireshark`. `perf` is **not** here — `kernel.sh` owns it so
+  it matches the kernel.
+- **Realtime tools** (`common.sh` → `### REALTIME TOOLS`): `realtime-setup`,
+  `tuna`, and `tuned-profiles-realtime` are shipped in **every** tag (not just the
+  RT kernels). `tuna` is in el10 baseos; `realtime-setup` +
+  `tuned-profiles-realtime` come from the CentOS Stream 10 RT repo (enabled only
+  for that install — it does not drag in the RT kernel).
+- **Extra tools** (`common.sh` → `### EXTRA TOOLS`): `nicstat` and `tiptop`,
+  pulled from Fedora 43 (not in el10/EPEL10), with deps satisfied by the el10
+  base.
+- **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
+  force-feedback driver (`hid-tmff-new.ko`), **built from source against the
+  now-final `kernel-devel`** so its `vermagic` matches *whatever* kernel the
+  variant installed. Verified loudly (`vermagic` == kernel, `044f:b66e` alias),
+  installed to `/usr/lib/modules/<kver>/extra/hid-tmff2/`, `depmod`'d, with a
+  `modules-load.d` autoload drop-in.
+- **udev rules** (`files/udev/`, COPY'd into `/usr/lib/udev/rules.d/`):
+  `99-cie-acr122u.rules` (ACR122U CIE reader), `99-thrustmaster-wheel-perms.rules`
+  (Oversteer perms), `99-thrustmaster-uaccess.rules` (hidraw uaccess for
+  Proton/Steam Input), plus `99-thrustmaster.rules` (deadzone, installed from the
+  hid-tmff2 clone).
+
+### Repository layout
+
+```
+Containerfile              # ARG BASE_IMAGE + ARG KERNEL_FLAVOR; FROM ${BASE_IMAGE}
+build_files/
+  lib.sh                   # shared helpers (derive KVER, fc43 repo, COPR, versionlock)
+  kernel.sh                # dispatch on $KERNEL_FLAVOR: stock|hwe|rt-el10|vanilla|vanilla-rt
+  common.sh                # the shared additions: PACKAGES + EXTRA TOOLS + CIE assert
+  hid-tmff2.sh             # build the FFB kmod against the now-final kernel
+files/udev/                # udev rules COPY'd for all variants
+.github/workflows/build.yml  # matrix over the 5 {tag, base, flavor}
+```
+
+**Build order matters.** The Containerfile runs `kernel.sh` **first** (it sets
+the final kernel + matching `-devel` + aligns the kernel-coupled userspace),
+**then** `common.sh` (the kernel-independent additions), **then** `hid-tmff2.sh`
+(which builds against `/usr/src/kernels/<final kver>`), then `bootc container
+lint`.
+
+### Build a variant locally
+
+```bash
+podman build \
+  --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts-hwe \
+  --build-arg KERNEL_FLAVOR=hwe \
+  -t ghcr.io/napanto/bluefin-dx-custom:lts-hwe .
+```
+
+`BASE_IMAGE` / `KERNEL_FLAVOR` pairs per tag are in the table at the top of the
+`Containerfile`.
+
+---
+
+## How the `hwe` bug-fix works (and its fragility)
 
 `perf`, `python3-perf`, `kernel-tools`, `kernel-tools-libs`, `libperf` are built
-from the **kernel** SRPM, so their exact NEVRA must equal the kernel's
-(`6.19.14-101.fc43` at time of writing). The build:
+from the **kernel** SRPM, so their exact NEVRA must equal the kernel's. For the
+`hwe` flavor, `build_files/kernel.sh`:
 
-1. Derives `KVER` from `kernel-core`.
+1. Derives `KVER` from `kernel-core`, asserts it's `fc43`.
 2. Downloads those five RPMs at the **exact NEVRA from Fedora Koji**
    (`kojipkgs.fedoraproject.org`), verifying each NEVRA.
 3. Also pulls **`fc43` `llvm-libs` (21.1) + `llvm-filesystem`**, because the
-   `fc43` `perf` links `libLLVM.so.21.1` and needs the `LLVM_21.1` symbol set
-   (including targets el10's LLVM omits, e.g. XCore). This is the only non-kernel
-   pin; it does **not** trigger a glibc cascade (`fc43` `llvm-libs` only needs
-   ≤ `GLIBC_2.38`; el10 ships `2.39`).
-4. Installs them, taking the dep `libpfm` from el10, and `--force`-swaps the
-   kernel-coupled set (their only unmet "dep" on el10 is the cosmetic virtual
-   provide `filesystem(unmerged-sbin-symlinks)` — el10 is already merged-usr, so
-   it is physically satisfied).
-5. Bumps `kernel-headers` to the current `fc43` build for consistency.
-6. Verifies every NEVRA matches `KVER` and that `perf --version` reports it.
+   `fc43` `perf` links `libLLVM.so.21.1` (`LLVM_21.1` symbol set, including
+   targets el10's LLVM omits, e.g. XCore). This is the only non-kernel pin and it
+   does **not** trigger a glibc cascade (`fc43 llvm-libs` needs ≤ `GLIBC_2.38`;
+   el10 has `2.39`).
+4. `--force`-swaps the kernel-coupled set (their only unmet el10 "dep" is the
+   cosmetic `filesystem(unmerged-sbin-symlinks)`; el10 is merged-usr) and bumps
+   `kernel-headers`.
+5. Verifies every NEVRA matches `KVER` and that `perf --version` reports it —
+   **failing the build loudly** otherwise rather than shipping a mismatched perf.
 
-**Fragility / things to watch:**
+`bpftool` / `libbpf` / `libtraceevent` are left at el10 on purpose (el10 ships
+newer builds than fc43; replacing them would be a downgrade).
 
-- The fix depends on Koji keeping the exact kernel-NEVRA RPMs. Fedora prunes old
-  Koji builds eventually; if upstream pins an *old* HWE kernel whose RPMs have
-  been garbage-collected from Koji, the build will **fail loudly** (by design).
-  Fix: bump the upstream base, or temporarily comment out the bug-fix `RUN`.
-- The `fc43` `llvm-libs` pin (`21.1`) tracks whatever the `fc43` `perf` was built
-  against. If a future kernel's `perf` links a different `libLLVM` soname, you
-  may need to adjust — the build will fail at the `perf --version` check, not
-  ship something broken.
-- `bpftool` / `libbpf` / `libtraceevent` are **left at el10** on purpose: they
-  are decoupled SRPMs and el10 currently ships **newer** builds than `fc43`.
-  Replacing them would be a downgrade. There are commented hooks in the
-  `Containerfile` if you ever want the `fc43` ones.
+**Fragility:** the fix depends on Koji keeping the exact kernel-NEVRA RPMs.
+Fedora eventually prunes old Koji builds; if upstream pins an *old* HWE kernel
+whose RPMs are gone, the build fails loudly (by design) — bump the base, or use a
+different variant.
 
 ---
 
 ## Thrustmaster T300RS force feedback (`hid-tmff2`)
 
 The image ships the out-of-tree [`hid-tmff2`](https://github.com/Kimplul/hid-tmff2)
-force-feedback driver for the Thrustmaster T300RS (and siblings), replacing a
-previous host-side hack that self-compiled the module into `/var` and `insmod`'d
-it with a `chcon` dance. See the `### KERNEL MODULE: hid-tmff2` block in the
-`Containerfile`.
+FFB driver. On every rebuild `build_files/hid-tmff2.sh`:
 
-**How it's built.** On every rebuild the `Containerfile`:
+1. Derives `KVER` from the installed kernel (never hardcoded).
+2. `git clone --recurse-submodules`s the repo and `make`s **only** the FFB
+   driver against `/usr/src/kernels/$KVER` (deps: `git-core`,
+   `elfutils-libelf-devel`; `gcc`/`make` are in the base).
+3. Verifies the product `hid-tmff-new.ko`'s **`vermagic` == `$KVER`** and that it
+   carries the `044f:b66e` alias — **failing loudly** otherwise.
+4. Installs **only** that module to `/usr/lib/modules/$KVER/extra/hid-tmff2/`,
+   `depmod`s, and drops `/usr/lib/modules-load.d/hid-tmff2.conf` so it autoloads.
 
-1. Derives `KVER` from `kernel-core` (never hardcoded).
-2. `git clone --recurse-submodules`s the upstream repo and runs
-   `make -C . KDIR="/usr/src/kernels/$KVER"` against the in-image
-   `kernel-devel` (the only build deps added are `git-core` and
-   `elfutils-libelf-devel`; `gcc`/`make` are already in the base).
-3. Verifies the product `hid-tmff-new.ko`'s **`vermagic` matches `$KVER`** and
-   that it carries the `044f:b66e` alias — failing the build loudly otherwise.
-4. Installs **only** that one module to
-   `/usr/lib/modules/$KVER/extra/hid-tmff2/hid-tmff-new.ko`, runs `depmod`, and
-   drops `/usr/lib/modules-load.d/hid-tmff2.conf` (one line, `hid-tmff-new`) so
-   it autoloads at boot with the correct SELinux context.
+> **Built from source, not `akmods`:** the el10 base lacks the akmods toolchain,
+> and a prebuilt kmod would need an exact `vermagic` match. Compiling in-image
+> against `/usr/src/kernels/$KVER` guarantees the match for **every** variant's
+> kernel — stock, HWE, RT, and vanilla alike.
 
-> **Built from source, not via `akmods`:** the el10 base lacks the
-> `akmods`/`kmodtool`/`rpmbuild` toolchain, and a prebuilt kmod would need an
-> exact `vermagic` match to the grafted `fc43` HWE kernel. Compiling in-image
-> against `/usr/src/kernels/$KVER` guarantees the match on every rebuild.
+The in-tree `hid_thrustmaster` driver is **kept** (it does the `b65d → b66e`
+game-mode handshake); we only **add** `hid-tmff-new` for FFB. Nothing is
+blacklisted; the `hid-tminit` submodule is deliberately **not** built (it would
+race the in-tree driver).
 
-**Driver architecture.** The in-tree `hid_thrustmaster` driver is **kept** (it
-performs the `044f:b65d → b66e` game-mode init handshake); we only **add**
-`hid-tmff-new` to drive FFB on the resulting `b66e` device. Nothing is
-blacklisted, and the `hid-tminit` submodule is deliberately **not** built or
-installed (loading it would race the in-tree driver). `lsmod` shows the loaded
-module as `hid_tmff_new`; it registers a HID driver named `tmff2`.
-
-**udev rules** ship in `/usr/lib/udev/rules.d/` (image-owned, **not** `/etc`):
+**udev rules** (`/usr/lib/udev/rules.d/`, image-owned, not `/etc`):
 
 | Rule | Purpose | Source |
 | --- | --- | --- |
-| `99-thrustmaster.rules` | Removes the wheel deadzone via `evdev-joystick`/`jscal` (needs `linuxconsoletools`, layered in `### PACKAGES`). | copied from the upstream clone at build time |
-| `99-thrustmaster-wheel-perms.rules` | Oversteer's official perms rule — `chmod 666`s the `tmff2` sysfs tuning attrs (`range`, `gain`, `spring_level`, …) so the Oversteer flatpak can write wheel settings (matches `DRIVER=="tmff2"`). | `files/udev/`, fetched from [`berarma/oversteer`](https://github.com/berarma/oversteer) |
-| `99-thrustmaster-uaccess.rules` | Grants the logged-in user `uaccess` to the T300RS `hidraw` node so Proton / Steam Input and FFB tools can talk to the wheel. | `files/udev/` |
+| `99-thrustmaster.rules` | deadzone via `evdev-joystick`/`jscal` (needs `linuxconsoletools`) | the upstream clone, at build time |
+| `99-thrustmaster-wheel-perms.rules` | Oversteer perms — `chmod 666` the `tmff2` sysfs tuning attrs (`DRIVER=="tmff2"`) | `files/udev/` (from `berarma/oversteer`) |
+| `99-thrustmaster-uaccess.rules` | hidraw `uaccess` for Proton / Steam Input | `files/udev/` |
+| `99-cie-acr122u.rules` | ACR122U CIE reader: no-autosuspend + `uaccess` (pairs with `pcsc-lite-acsccid`) | `files/udev/` |
 
 ---
 
@@ -204,16 +252,15 @@ module as `hid_tmff_new`; it registers a HID driver named `tmff2`.
 
 - **Repository:** private.
 - **GHCR package** `ghcr.io/napanto/bluefin-dx-custom`: **public** — so the host
-  can `bootc`-pull with no registry auth. The image contains only public
-  packages over a public base; there are no secrets in it, so a public package
-  is harmless and avoids host-side pull-token plumbing.
+  can `bootc`-pull with no auth. The image contains only public packages over a
+  public base; there are no secrets, so a public package is harmless.
 
-### Fully-private alternative (if you make the package private)
+### Fully-private alternative
 
-If you'd rather keep the package private, the host needs a GHCR pull token:
+If you keep the package private, the host needs a GHCR pull token:
 
 ```bash
-# Create a classic PAT with read:packages, then on the host:
+# Classic PAT with read:packages, then on the host:
 sudo install -d -m700 /etc/ostree
 printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' \
   "$(printf 'napanto:ghp_XXXX' | base64 -w0)" \
@@ -221,12 +268,12 @@ printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' \
 sudo chmod 600 /etc/ostree/auth.json
 ```
 
-`bootc` reads `/etc/ostree/auth.json` for pulls. (Public package is simpler.)
+`bootc` reads `/etc/ostree/auth.json` for pulls.
 
 ## Signing
 
-The CI does **not** cosign-sign the image; the host pulls unverified
-(`--enforce-container-sigpolicy=false`), matching the current upstream tracking.
-If you later want verified pulls, add a cosign keypair (`SIGNING_SECRET` repo
-secret + `cosign.pub` in the repo), sign in CI, and drop a matching
-`/etc/containers/policy.json` + registry config on the host.
+CI does **not** cosign-sign the images; the host pulls unverified, matching the
+current upstream tracking. To switch to verified pulls later, add a cosign
+keypair (`SIGNING_SECRET` repo secret + `cosign.pub`), sign in CI, and drop a
+matching `/etc/containers/policy.json` + registry config on the host.
+```

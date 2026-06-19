@@ -1,10 +1,10 @@
 ---
-name: Build custom Bluefin DX image
+name: Build custom Bluefin DX images
 
 # Triggers:
-#   * schedule  -> daily rebuild so we pick up new upstream lts-hwe images
-#                  (kernel bump => the fc43 bug-fix re-derives KVER each run)
-#   * push      -> rebuild when you change the Containerfile / workflow
+#   * schedule  -> daily rebuild so we pick up new upstream bases (kernel bumps;
+#                  the hwe/vanilla logic re-derives the version each run)
+#   * push      -> rebuild when you change build_files/ / Containerfile / workflow
 #   * workflow_dispatch -> manual "Run workflow" button
 #   * pull_request -> build-only smoke test (does NOT push)
 on:
@@ -24,20 +24,42 @@ on:
 
 env:
   IMAGE_NAME: bluefin-dx-custom
-  IMAGE_TAG: lts-hwe # mirrors upstream ghcr.io/ublue-os/bluefin-dx:lts-hwe
   IMAGE_REGISTRY: ghcr.io/${{ github.repository_owner }}
 
+# Do NOT cancel-in-progress across the whole workflow: each matrix variant is
+# independent and we never want one variant's rerun to kill another's build.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build and push image
+    name: ${{ matrix.tag }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write # required to push to GHCR
+    strategy:
+      # Independent variants: one failing must NOT block the others. In
+      # particular :lts-hwe (the daily driver) must always build/publish.
+      fail-fast: false
+      matrix:
+        include:
+          - tag: lts
+            base: ghcr.io/ublue-os/bluefin-dx:lts
+            flavor: stock
+          - tag: lts-rt
+            base: ghcr.io/ublue-os/bluefin-dx:lts
+            flavor: rt-el10
+          - tag: lts-hwe
+            base: ghcr.io/ublue-os/bluefin-dx:lts-hwe
+            flavor: hwe
+          - tag: lts-vanilla
+            base: ghcr.io/ublue-os/bluefin-dx:lts
+            flavor: vanilla
+          - tag: lts-vanilla-rt
+            base: ghcr.io/ublue-os/bluefin-dx:lts
+            flavor: vanilla-rt
 
     steps:
       - name: Checkout
@@ -51,7 +73,7 @@ jobs:
         id: refs
         run: |
           echo "registry=${IMAGE_REGISTRY,,}" >> "$GITHUB_OUTPUT"
-          echo "image=${IMAGE_NAME,,}"       >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE_NAME,,}"        >> "$GITHUB_OUTPUT"
 
       # Build with podman/buildah. Tag with both the stable tag and a
       # date-stamped tag so you can roll back to a known-good build.
@@ -59,30 +81,67 @@ jobs:
         id: build
         run: |
           set -euxo pipefail
-          DATE_TAG="${IMAGE_TAG}.$(date +%Y%m%d)"
+          DATE_TAG="${{ matrix.tag }}.$(date +%Y%m%d)"
           podman build \
             --pull=always \
-            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+            --build-arg BASE_IMAGE="${{ matrix.base }}" \
+            --build-arg KERNEL_FLAVOR="${{ matrix.flavor }}" \
+            -t "${IMAGE_NAME}:${{ matrix.tag }}" \
             -t "${IMAGE_NAME}:${DATE_TAG}" \
             -f Containerfile .
           echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
 
-      # Sanity-check the freshly built image: perf must match the kernel.
-      - name: Verify kernel/perf alignment
+      # Sanity-check the freshly built image. perf must run and -- for the
+      # variants whose userspace tracks the kernel (hwe + vanilla*) -- the
+      # perf/kernel-tools NEVRA must equal the kernel. For stock/rt-el10 the
+      # el10 userspace matches the el10 kernel major, so we only require that
+      # perf runs and the hid-tmff2 module's vermagic matches the kernel.
+      - name: Verify image
         run: |
           set -euxo pipefail
-          podman run --rm "${IMAGE_NAME}:${IMAGE_TAG}" bash -c '
+          podman run --rm "${IMAGE_NAME}:${{ matrix.tag }}" bash -c '
             set -e
-            KVER=$(rpm -q --qf "%{VERSION}-%{RELEASE}" kernel-core)
-            for p in perf python3-perf kernel-tools kernel-tools-libs libperf; do
-              v=$(rpm -q --qf "%{VERSION}-%{RELEASE}" "$p")
-              [ "$v" = "$KVER" ] || { echo "MISMATCH: $p=$v kernel=$KVER"; exit 1; }
+            FLAVOR="'"${{ matrix.flavor }}"'"
+            KVER=$(rpm -q --qf "%{VERSION}-%{RELEASE}.%{ARCH}" kernel-core 2>/dev/null \
+                   || rpm -q --qf "%{VERSION}-%{RELEASE}.%{ARCH}" kernel-rt-core)
+            KVR=${KVER%.*}
+            echo "kernel: ${KVER}"
+            # perf must at least run.
+            perf --version
+            # hid-tmff2 vermagic must match the installed kernel.
+            mod="/usr/lib/modules/${KVER}/extra/hid-tmff2/hid-tmff-new.ko"
+            [ -f "$mod" ] || { echo "MISSING kmod $mod"; exit 1; }
+            vm=$(modinfo -F vermagic "$mod" | awk "{print \$1}")
+            [ "$vm" = "$KVER" ] || { echo "vermagic $vm != kernel $KVER"; exit 1; }
+            # For kernel-tracking flavors, perf NEVRA must equal the kernel.
+            case "$FLAVOR" in
+              hwe|vanilla|vanilla-rt)
+                for p in perf python3-perf kernel-tools kernel-tools-libs libperf; do
+                  v=$(rpm -q --qf "%{VERSION}-%{RELEASE}" "$p")
+                  [ "$v" = "$KVR" ] || { echo "MISMATCH: $p=$v kernel=$KVR"; exit 1; }
+                done
+                perf --version | grep -q "$KVR"
+                ;;
+            esac
+            # The acsccid COPR must be left DISABLED on the final image (the repo
+            # file persists with enabled=0; assert no acsccid repo is enabled=1).
+            f="/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:acshk:acsccid.repo"
+            if [ -f "$f" ]; then
+              grep -q "^enabled=1" "$f" && { echo "acsccid COPR still ENABLED"; exit 1; } || true
+            fi
+            # CIE + Thrustmaster rules must be present.
+            for r in 99-cie-acr122u.rules 99-thrustmaster.rules \
+                     99-thrustmaster-wheel-perms.rules 99-thrustmaster-uaccess.rules; do
+              [ -f "/usr/lib/udev/rules.d/$r" ] || { echo "MISSING udev rule $r"; exit 1; }
             done
-            perf --version | grep -q "$KVER"
-            echo "Verified perf/kernel-tools == kernel $KVER"
+            # realtime-setup + tuna + tuned-profiles-realtime must be in ALL tags.
+            rpm -q realtime-setup tuned-profiles-realtime >/dev/null \
+              || { echo "MISSING realtime-setup/tuned-profiles-realtime"; exit 1; }
+            command -v tuna >/dev/null || { echo "MISSING tuna"; exit 1; }
+            echo "Verified ${FLAVOR}: kernel ${KVER}, perf OK, hid-tmff2 vermagic OK, rules present"
           '
 
-      # --- Push (skipped on pull_request and on non-default branches) --------
+      # --- Push (skipped on pull_request) ------------------------------------
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
         uses: redhat-actions/podman-login@v1
@@ -97,11 +156,11 @@ jobs:
         uses: redhat-actions/push-to-registry@v2
         with:
           image: ${{ steps.refs.outputs.image }}
-          tags: ${{ env.IMAGE_TAG }} ${{ steps.build.outputs.date_tag }}
+          tags: ${{ matrix.tag }} ${{ steps.build.outputs.date_tag }}
           registry: ${{ steps.refs.outputs.registry }}
 
       - name: Image published
         if: github.event_name != 'pull_request'
         run: |
-          echo "Pushed ${{ steps.refs.outputs.registry }}/${{ steps.refs.outputs.image }}:${IMAGE_TAG}"
+          echo "Pushed ${{ steps.refs.outputs.registry }}/${{ steps.refs.outputs.image }}:${{ matrix.tag }}"
           echo "Digest: ${{ steps.push.outputs.digest }}"
