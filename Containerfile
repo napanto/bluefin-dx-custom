@@ -62,9 +62,19 @@ RUN --mount=type=cache,target=/var/cache/dnf \
 
 # ============================================================================
 # STEP 2: COMMON -- the shared additions (packages + extra tools + ntsync + CIE).
+# Installs `schedtool` (the runtime dep of schedtoold below), among others.
 # ============================================================================
 RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/common.sh
+
+# ============================================================================
+# STEP 2b: SCHEDTOOLD -- build the kernel-independent userspace schedtoold daemon
+# from source (binary -> /usr/local/bin, unit -> /usr/lib/systemd/system DISABLED,
+# example config -> /usr/share/schedtoold). Runs for ALL variants; placed after
+# common.sh because schedtoold shells out to the `schedtool` it installs.
+# ============================================================================
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/schedtoold.sh
 
 # ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.

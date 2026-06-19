@@ -80,22 +80,26 @@ rpm -q realtime-setup tuned-profiles-realtime >/dev/null \
 rm -f /etc/yum.repos.d/_centos-rt-tools.repo
 
 # ===========================================================================
-# ### EXTRA TOOLS (Fedora-only): nicstat, tiptop
+# ### EXTRA TOOLS (Fedora-only): nicstat, tiptop, schedtool
 # ===========================================================================
 # Not packaged for el<N>/EPEL<N>, but exist in Fedora (latest stable, detected
 # dynamically) with el<N>-satisfiable runtime deps. Download the fc<latest> RPMs
 # from a DISABLED Fedora repo and install them; deps resolve from the el<N> base
 # (no Fedora cascade). Fail loudly if a dep can't be satisfied.
+#
+# schedtool (1.3.0, glibc-only CLI) is a normal Fedora package with no el<N>/EPEL
+# build; it lands at /usr/bin (correct -- do NOT relocate). It is ALSO the runtime
+# dependency of schedtoold (schedtoold.sh), which shells out to `schedtool`.
 FREL="$(latest_fedora)" || { echo "FATAL: cannot detect latest stable Fedora release"; exit 1; }
 echo "--- extra tools from Fedora ${FREL} ---"
 write_fedora_repo fxextra "${FREL}"
 EXTRA_WORK="$(mktemp -d)"; cd "${EXTRA_WORK}"
 dnf download -y --nogpgcheck --arch="${ARCH},noarch" \
-    --disablerepo='*' --enablerepo='fxextra*' nicstat tiptop \
-    || { echo "FATAL: cannot download nicstat/tiptop from Fedora ${FREL}"; exit 1; }
-dnf -y install --setopt=install_weak_deps=False ./nicstat-*.rpm ./tiptop-*.rpm
-command -v nicstat >/dev/null && command -v tiptop >/dev/null \
-    || { echo "FATAL: nicstat/tiptop not on PATH after install"; exit 1; }
+    --disablerepo='*' --enablerepo='fxextra*' nicstat tiptop schedtool \
+    || { echo "FATAL: cannot download nicstat/tiptop/schedtool from Fedora ${FREL}"; exit 1; }
+dnf -y install --setopt=install_weak_deps=False ./nicstat-*.rpm ./tiptop-*.rpm ./schedtool-*.rpm
+command -v nicstat >/dev/null && command -v tiptop >/dev/null && command -v schedtool >/dev/null \
+    || { echo "FATAL: nicstat/tiptop/schedtool not on PATH after install"; exit 1; }
 rm -f /etc/yum.repos.d/_fxextra.repo
 cd /; rm -rf "${EXTRA_WORK}"
 
