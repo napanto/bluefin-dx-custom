@@ -55,6 +55,85 @@ dnf -y install --setopt=install_weak_deps=False \
     wireshark
 
 # ===========================================================================
+# ### MUTTER PIN -- TEMPORARY workaround for the mutter-49.4-6 GNOME-Shell crash
+# ===========================================================================
+# TEMPORARY WORKAROUND (remove once upstream ships a fixed mutter):
+# The bluefin/el<N> base bumped mutter to 49.4-6.el<N>, which CRASHES GNOME Shell
+# on startup -- gnome-shell -> meta_context_start in libmutter aborts via a fatal
+# g_log, GDM then crash-loops to a blank screen. The KNOWN-GOOD version is
+# 49.4-4.el<N>, which boots fine alongside the COPR gnome-shell-49.5-100.el<N>...
+# already in this image. So we DOWNGRADE mutter (+ mutter-common and any other
+# installed mutter-* subpackage that must version-match) back to 49.4-4.el<N> and
+# versionlock it, so the FINAL image ships -4 no matter what -6 the base brought in.
+#
+# Do NOT touch gnome-shell -- it stays at 49.5-100..., which pairs fine with -4.
+#
+# A parallel research effort may supersede this with the proper upstream fix; this
+# whole step should then be deleted.
+#
+# Source of 49.4-4: the enabled CentOS Stream <N> AppStream repo STILL CARRIES -4
+# (it ships -3/-4/-6 concurrently), so a plain dnf install at the exact -4 NEVRA
+# downgrades cleanly with full dep resolution -- no external repo needed. If a
+# future AppStream compose ever drops -4, we FALL BACK to the exact -4 RPMs from
+# the CentOS Stream build system (kojihub.stream.centos.org), downloaded + locally
+# installed like the nicstat/llvm patterns. The el version is derived (never
+# hardcoded el10).
+MUTTER_GOOD="49.4-4.el${EL}"
+echo "--- mutter pin: forcing mutter -> ${MUTTER_GOOD} (workaround for -6 GDM crash) ---"
+
+# Enumerate the mutter-* subpackages ACTUALLY installed (the base ships just
+# `mutter` + `mutter-common`; deriving the set keeps -common and any future
+# version-matched subpackage in lockstep instead of hardcoding names).
+mapfile -t MUTTER_PKGS < <(rpm -qa --qf '%{NAME}\n' 'mutter*' | sort -u)
+[ "${#MUTTER_PKGS[@]}" -gt 0 ] \
+    || { echo "FATAL: no mutter* packages installed -- base layout changed"; exit 1; }
+echo "installed mutter subpackages: ${MUTTER_PKGS[*]}"
+
+# Skip if the base already ships -4 (e.g. it got fixed upstream); otherwise pin.
+if rpm -q --qf '%{VERSION}-%{RELEASE}\n' mutter | grep -qx "${MUTTER_GOOD}"; then
+    echo "mutter already at ${MUTTER_GOOD}; nothing to downgrade"
+else
+    # Path A: pull -4 straight from the enabled repos (AppStream carries it).
+    MUTTER_NEVRA=()
+    for n in "${MUTTER_PKGS[@]}"; do MUTTER_NEVRA+=("${n}-${MUTTER_GOOD}"); done
+    if ! dnf -y install --setopt=install_weak_deps=False --allowerasing "${MUTTER_NEVRA[@]}"; then
+        # Path B (fallback): exact -4 RPMs from CentOS Stream Koji, local install.
+        echo "WARN: enabled repos no longer carry mutter ${MUTTER_GOOD}; falling back to CentOS Stream Koji"
+        KOJI_BASE="https://kojihub.stream.centos.org/kojifiles/packages/mutter/49.4/4.el${EL}"
+        MUTTER_WORK="$(mktemp -d)"; cd "${MUTTER_WORK}"
+        for n in "${MUTTER_PKGS[@]}"; do
+            got=""
+            for sub in "x86_64/${n}-${MUTTER_GOOD}.${ARCH}.rpm" "noarch/${n}-${MUTTER_GOOD}.noarch.rpm"; do
+                f="$(basename "${sub}")"
+                if curl -fsSL --retry 3 -o "${f}" "${KOJI_BASE}/${sub}" 2>/dev/null && [ -s "${f}" ]; then
+                    got="${f}"; break
+                fi
+                rm -f "${f}"
+            done
+            [ -n "${got}" ] \
+                || { echo "FATAL: cannot fetch ${n}-${MUTTER_GOOD} from Koji (${KOJI_BASE})"; exit 1; }
+        done
+        dnf -y install --setopt=install_weak_deps=False --allowerasing ./mutter*-${MUTTER_GOOD}.*.rpm \
+            || rpm -Uvh --oldpackage --replacepkgs --replacefiles ./mutter*-${MUTTER_GOOD}.*.rpm \
+            || { echo "FATAL: local install of mutter ${MUTTER_GOOD} RPMs failed"; exit 1; }
+        cd /; rm -rf "${MUTTER_WORK}"
+    fi
+fi
+
+# Assert EVERY installed mutter subpackage is now exactly -4 (fail loudly otherwise).
+for n in "${MUTTER_PKGS[@]}"; do
+    v="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "${n}" 2>/dev/null || true)"
+    test "${v}" = "${MUTTER_GOOD}" \
+        || { echo "FATAL: ${n} is ${v}, expected ${MUTTER_GOOD} after pin"; exit 1; }
+done
+
+# Versionlock so a later dnf transaction in this build can't drag mutter back to -6.
+if ensure_versionlock; then
+    dnf versionlock add 'mutter' 'mutter-common' 'mutter-*' || true
+fi
+echo "mutter pin OK: all of [${MUTTER_PKGS[*]}] at ${MUTTER_GOOD}, versionlocked (TEMP workaround)"
+
+# ===========================================================================
 # ### REALTIME TOOLS: realtime-setup, tuna (ALL variants)
 # ===========================================================================
 # Ship realtime-setup + tuna in EVERY tag (not just the RT kernels). `tuna` is in
