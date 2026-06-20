@@ -306,10 +306,25 @@ EOF
     # Derive the RT kernel id now that it's the only kernel.
     local RTKVER RTKVER_FULL
     RTKVER="$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' kernel-rt-core | head -1)"
-    # The RT kernel's uname carries a "+rt" suffix not encoded in rpm V-R.ARCH;
-    # kver_full() reads the real dir name from /usr/lib/modules (e.g.
-    # 6.12.0-233.el10.x86_64+rt). Use THAT for the devel tree + initramfs + kmod.
+    # The RT kernel's uname carries a "+rt" suffix that rpm's V-R.ARCH does NOT
+    # encode, and kernel-rt-devel ships its tree at /usr/src/kernels/<V-R>.ARCH+rt
+    # (and modules at /usr/lib/modules/<V-R>.ARCH+rt) -- NOT the bare V-R.ARCH. So
+    # we MUST derive the real "+rt" uname and use it for the devel-tree check, the
+    # initramfs regen, and the downstream zfs/hid-tmff2 kmod builds.
+    #
+    # Derive it authoritatively from the dir the kernel-rt module packages own (they
+    # list it under /lib/modules OR /usr/lib/modules depending on packaging), prefer
+    # the +suffix uname, and require it to actually exist on disk. kver_full() does
+    # exactly this; we ALSO sanity-cross-check it carries the +rt suffix here so a
+    # future packaging change that drops the suffix fails loudly instead of silently
+    # building against the wrong tree.
     RTKVER_FULL="$(kver_full)"
+    test -d "/usr/lib/modules/${RTKVER_FULL}" \
+        || { echo "FATAL: kernel-rt module dir /usr/lib/modules/${RTKVER_FULL} missing"; exit 1; }
+    case "${RTKVER_FULL}" in
+        *+rt) : ;;
+        *) echo "FATAL: rt-el10 expected a '+rt' uname for the kernel-rt module dir, got '${RTKVER_FULL}' (kernel-rt packaging changed?)"; exit 1 ;;
+    esac
     echo "RT kernel: ${RTKVER_FULL} (rpm V-R: ${RTKVER})"
     case "${RTKVER}" in
         *.el${EL}*) : ;;

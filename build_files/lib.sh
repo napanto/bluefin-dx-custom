@@ -144,17 +144,36 @@ kver_vr() {
 # does NOT encode -- notably CentOS kernel-rt uses "...x86_64+rt". So we derive it
 # from the directory the installed kernel package actually owns under
 # /usr/lib/modules (authoritative for the uname), falling back to the rpm form.
+#
+# Two subtleties handled here (both broke the rt-el10 build once CentOS bumped the
+# kernel-rt packaging):
+#   * kernel-rt-core records its module dir as "/lib/modules/<uname>" -- the LEGACY
+#     path, not "/usr/lib/modules/<uname>" -- so a grep anchored on /usr/lib/modules
+#     matched NOTHING and this fell through to the heuristic fallback. We match BOTH
+#     "/lib/modules" and "/usr/lib/modules" (the dir is physically the same on a
+#     merged-usr base).
+#   * when a stock kernel and the kernel-rt kernel share the SAME VERSION-RELEASE
+#     (e.g. both 6.12.0-233.el10), the bare "<base>" AND "<base>+rt" dirs can BOTH
+#     exist; the fallback must NOT prefer the bare one over a real suffixed kernel.
+#     We therefore prefer a SUFFIXED (e.g. +rt) module dir when one is present.
 kver_full() {
-    local k base full
+    local k base full suffixed
     base="$(kver_vr).$(arch)"
-    # The kernel-(rt-)core package owns /usr/lib/modules/<uname>/. Read it back.
+    # The kernel-(rt-)core package owns the module dir; rpm may list it under either
+    # /lib/modules (kernel-rt-core's current packaging) or /usr/lib/modules. Read it
+    # back and prefer a +suffix uname (rt) over a bare one if both are listed.
     k="$( { rpm -ql kernel-core 2>/dev/null; rpm -ql kernel-rt-core 2>/dev/null; } \
-         | grep -oE '/usr/lib/modules/[^/]+' | sed 's|/usr/lib/modules/||' | sort -u | head -1)"
-    if [ -n "${k}" ] && [ -d "/usr/lib/modules/${k}" ]; then
-        printf '%s' "${k}"; return 0
-    fi
-    # Fallback: prefer a +suffix dir matching base if it exists on disk.
-    for full in "${base}" "${base}+rt"; do
+         | grep -oE '(/usr)?/lib/modules/[^/]+' | sed -E 's|.*/lib/modules/||' | sort -u)"
+    # Among the owned dirs that actually exist on disk, prefer one with a '+' suffix.
+    suffixed="$(printf '%s\n' "${k}" | grep -E '\+' | while read -r d; do [ -d "/usr/lib/modules/${d}" ] && { printf '%s' "${d}"; break; }; done)"
+    if [ -n "${suffixed}" ]; then printf '%s' "${suffixed}"; return 0; fi
+    # else the first owned dir that exists on disk.
+    while read -r d; do
+        [ -n "${d}" ] && [ -d "/usr/lib/modules/${d}" ] && { printf '%s' "${d}"; return 0; }
+    done <<<"${k}"
+    # Fallback: prefer a +suffix dir matching base if it exists on disk (a suffixed
+    # kernel wins over the bare base when both are present).
+    for full in "${base}+rt" "${base}"; do
         if [ -d "/usr/lib/modules/${full}" ]; then printf '%s' "${full}"; return 0; fi
     done
     printf '%s' "${base}"
