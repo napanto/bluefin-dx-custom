@@ -11,10 +11,14 @@ name: Cleanup dead workarounds
 #   touches common.sh itself; the removal is done by the Claude Code GitHub Action.
 #
 # REQUIRED REPO SECRET
-#   ANTHROPIC_API_KEY -- the Anthropic API key the Claude Code Action uses to run
-#                        the removal + author the PR. Add it under
-#                        Settings > Secrets and variables > Actions. Without it the
-#                        "open-pr" job fails fast; detection still runs harmlessly.
+#   CLAUDE_CODE_OAUTH_TOKEN -- a Claude Code subscription token (Pro/Max). Generate
+#                        it locally in an authenticated Claude Code with
+#                        `claude setup-token`, then paste it under
+#                        Settings > Secrets and variables > Actions. The Claude Code
+#                        Action runs the removal + authors the PR on your
+#                        subscription, so there is no separate API billing. Without
+#                        it the "open-pr" job fails fast; detection still runs
+#                        harmlessly.
 #   (GITHUB_TOKEN is provided automatically; no secret needed for it.)
 
 # Triggers:
@@ -120,7 +124,7 @@ jobs:
         if: steps.existing.outputs.skip == 'false'
         uses: anthropics/claude-code-action@v1
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           prompt: |
             A temporary build workaround has gone dead: the image build's own guard
