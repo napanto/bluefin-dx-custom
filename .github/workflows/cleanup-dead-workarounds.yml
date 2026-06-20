@@ -119,7 +119,7 @@ jobs:
       # Hand the actual edit + PR to the Claude Code GitHub Action. Its prompt is
       # tightly scoped: delete ONLY the fenced mutter-pin block and its two helper
       # functions, leave the rest of common.sh byte-for-byte untouched, and open a
-      # PR (no merge). Requires the ANTHROPIC_API_KEY secret documented above.
+      # PR (no merge). Requires the CLAUDE_CODE_OAUTH_TOKEN secret documented above.
       - name: Remove dead workaround and open PR (Claude)
         if: steps.existing.outputs.skip == 'false'
         uses: anthropics/claude-code-action@v1
