@@ -1,0 +1,167 @@
+---
+name: Cleanup dead workarounds
+
+# PURPOSE
+#   The image build self-disables temporary workarounds once upstream fixes them.
+#   When a workaround's guard in build_files/common.sh goes dead it prints a marker
+#   line:  "WORKAROUND-INACTIVE: <name> (...)".  This job watches the BUILD's own
+#   verdict (the single source of truth -- it never re-implements the predicate),
+#   and once a workaround has been inactive on the last two consecutive successful
+#   builds it opens a PR that deletes the dead code. It NEVER auto-merges and NEVER
+#   touches common.sh itself; the removal is done by the Claude Code GitHub Action.
+#
+# REQUIRED REPO SECRET
+#   ANTHROPIC_API_KEY -- the Anthropic API key the Claude Code Action uses to run
+#                        the removal + author the PR. Add it under
+#                        Settings > Secrets and variables > Actions. Without it the
+#                        "open-pr" job fails fast; detection still runs harmlessly.
+#   (GITHUB_TOKEN is provided automatically; no secret needed for it.)
+
+# Triggers:
+#   * schedule -> weekly sweep
+#   * workflow_dispatch -> manual "Run workflow" button
+on:
+  schedule:
+    - cron: "30 7 * * 1" # 07:30 UTC every Monday
+  workflow_dispatch:
+
+# Never run two cleanup sweeps at once.
+concurrency:
+  group: cleanup-dead-workarounds
+  cancel-in-progress: false
+
+# Least privilege at the top level: detection only needs to READ. The single job
+# that opens a PR escalates its own permissions locally (see open-pr below).
+permissions:
+  contents: read
+
+jobs:
+  # -------------------------------------------------------------------------
+  # detect: read the build's own marker output. contents:read is enough.
+  # -------------------------------------------------------------------------
+  detect:
+    name: Detect dead workarounds
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read # read repo + read Actions run logs via gh, nothing more
+    outputs:
+      inactive: ${{ steps.scan.outputs.inactive }}
+      names: ${{ steps.scan.outputs.names }}
+      run_ids: ${{ steps.scan.outputs.run_ids }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Marker-driven, generic detection with a 2-consecutive-build anti-flap
+      # guard. The logic lives in a script so it is bash -n / shellcheck clean and
+      # unit-testable; see .github/scripts/detect-dead-workarounds.sh.
+      - name: Scan latest successful builds for inactive markers
+        id: scan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_WORKFLOW: build.yml
+          BUILD_BRANCH: main
+          CONSECUTIVE: "2"
+        run: bash .github/scripts/detect-dead-workarounds.sh
+
+      - name: Report
+        run: |
+          echo "inactive=${{ steps.scan.outputs.inactive }}"
+          echo "names=${{ steps.scan.outputs.names }}"
+          echo "run_ids=${{ steps.scan.outputs.run_ids }}"
+
+  # -------------------------------------------------------------------------
+  # open-pr: only runs when detection CONFIRMED a dead workaround. This is the
+  # ONLY job that can write to the repo, and it still cannot merge anything.
+  # -------------------------------------------------------------------------
+  open-pr:
+    name: Open removal PR
+    needs: detect
+    if: needs.detect.outputs.inactive == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the removal branch
+      pull-requests: write # open the PR
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Idempotency: do not open a second PR if one for this cleanup is already
+      # open. We match on a stable title prefix AND on our branch-name prefix so a
+      # rerun, or a still-open earlier sweep, is a no-op.
+      - name: Check for an existing open cleanup PR
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          open_json="$(gh pr list --state open \
+            --json number,title,headRefName \
+            --jq '[.[] | select(
+                     (.title | startswith("chore: remove dead mutter-pin workaround"))
+                     or (.headRefName | startswith("chore/remove-dead-workaround"))
+                   )]')"
+          count="$(echo "${open_json}" | jq 'length')"
+          if [ "${count}" -gt 0 ]; then
+            echo "An open cleanup PR already exists; skipping."
+            echo "${open_json}" | jq -r '.[] | "  #\(.number) \(.title)"'
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Hand the actual edit + PR to the Claude Code GitHub Action. Its prompt is
+      # tightly scoped: delete ONLY the fenced mutter-pin block and its two helper
+      # functions, leave the rest of common.sh byte-for-byte untouched, and open a
+      # PR (no merge). Requires the ANTHROPIC_API_KEY secret documented above.
+      - name: Remove dead workaround and open PR (Claude)
+        if: steps.existing.outputs.skip == 'false'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            A temporary build workaround has gone dead: the image build's own guard
+            now prints the inactivity marker on the last two consecutive successful
+            builds, so the workaround code is safe to delete.
+
+            Detected inactive workaround name(s): ${{ needs.detect.outputs.names }}
+            Confirmed from build run id(s): ${{ needs.detect.outputs.run_ids }}
+
+            TASK -- remove ONLY the dead "mutter-pin" workaround from
+            build_files/common.sh, making no other change:
+
+            1. Delete the entire fenced MUTTER PIN block. It begins at the header
+               comment line that starts with "# ### MUTTER PIN" (and its preceding
+               "# =====" banner line) and ends immediately BEFORE the next section
+               header banner for "# ### REALTIME TOOLS" (delete up to but NOT
+               including that REALTIME TOOLS "# =====" banner line). This region
+               includes the long explanatory comment, the `MUTTER_GOOD=...`
+               assignment, and the whole `if ! mutter_pin_needed; then ... fi`
+               construct.
+            2. Also delete the two helper functions defined for this workaround:
+               `mutter_pin_needed` and `rpm_label_gt` (including their leading
+               doc comments), wherever they sit inside that block.
+            3. Do NOT modify ANY other line of common.sh. Do not touch the
+               PACKAGES, REALTIME TOOLS, EXTRA TOOLS, NTSYNC, or UDEV sections, the
+               shebang, set -euxo, or the lib.sh sourcing. The file must still be a
+               valid bash script (run `bash -n build_files/common.sh`).
+            4. Do NOT touch any other file in the repo, and do NOT change this
+               workflow or its detection script.
+
+            Then open a pull request (do NOT merge it):
+              * branch name: chore/remove-dead-workaround-mutter-pin
+              * title: chore: remove dead mutter-pin workaround (upstream resolved)
+              * body: explain that build_files/common.sh printed
+                "WORKAROUND-INACTIVE: mutter-pin" on the last two consecutive
+                successful builds (reference the run id(s) above), so the pin is no
+                longer needed and the block plus its helper functions were removed.
+                Note that a human should review and merge.
+          claude_args: |
+            --allowedTools "Read,Edit,Bash(bash -n:*),Bash(git:*),Bash(gh pr create:*)"
+
+      - name: Nothing to do
+        if: steps.existing.outputs.skip == 'true'
+        run: echo "Open cleanup PR already exists; no new PR created."
