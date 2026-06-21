@@ -7,18 +7,17 @@ name: Cleanup dead workarounds
 #   line:  "WORKAROUND-INACTIVE: <name> (...)".  This job watches the BUILD's own
 #   verdict (the single source of truth -- it never re-implements the predicate),
 #   and once a workaround has been inactive on the last two consecutive successful
-#   builds it opens a PR that deletes the dead code. It NEVER auto-merges and NEVER
-#   touches common.sh itself; the removal is done by the Claude Code GitHub Action.
+#   builds it deletes the dead code and commits it straight to the default branch
+#   (no PR, no human approval). The edit itself is done by the Claude Code Action.
 #
 # REQUIRED REPO SECRET
 #   CLAUDE_CODE_OAUTH_TOKEN -- a Claude Code subscription token (Pro/Max). Generate
 #                        it locally in an authenticated Claude Code with
 #                        `claude setup-token`, then paste it under
 #                        Settings > Secrets and variables > Actions. The Claude Code
-#                        Action runs the removal + authors the PR on your
-#                        subscription, so there is no separate API billing. Without
-#                        it the "open-pr" job fails fast; detection still runs
-#                        harmlessly.
+#                        Action runs the removal edit on your subscription, so there
+#                        is no separate API billing. Without it the commit-removal
+#                        job fails fast; detection still runs harmlessly.
 #   (GITHUB_TOKEN is provided automatically; no secret needed for it.)
 
 # Triggers:
@@ -35,7 +34,8 @@ concurrency:
   cancel-in-progress: false
 
 # Least privilege at the top level: detection only needs to READ. The single job
-# that opens a PR escalates its own permissions locally (see open-pr below).
+# that commits the removal escalates its own permissions locally (see
+# commit-removal below).
 permissions:
   contents: read
 
