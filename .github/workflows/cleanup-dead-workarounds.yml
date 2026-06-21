@@ -75,53 +75,44 @@ jobs:
           echo "run_ids=${{ steps.scan.outputs.run_ids }}"
 
   # -------------------------------------------------------------------------
-  # open-pr: only runs when detection CONFIRMED a dead workaround. This is the
-  # ONLY job that can write to the repo, and it still cannot merge anything.
+  # commit-removal: only runs when detection CONFIRMED a dead workaround. It
+  # deletes the dead code and commits it STRAIGHT to the default branch -- no
+  # PR, no human approval. This is the ONLY job that can write to the repo.
   # -------------------------------------------------------------------------
-  open-pr:
-    name: Open removal PR
+  commit-removal:
+    name: Remove dead workaround (commit to main)
     needs: detect
     if: needs.detect.outputs.inactive == 'true'
     runs-on: ubuntu-24.04
     permissions:
-      contents: write # create the removal branch
-      pull-requests: write # open the PR
+      contents: write # commit the removal straight to the default branch
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # Idempotency: do not open a second PR if one for this cleanup is already
-      # open. We match on a stable title prefix AND on our branch-name prefix so a
-      # rerun, or a still-open earlier sweep, is a no-op.
-      - name: Check for an existing open cleanup PR
-        id: existing
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Idempotency: if a previous sweep already deleted the block (but the builds
+      # we sampled still carried the marker), there is nothing to do. Detect by the
+      # ABSENCE of the guard function, not by any PR state.
+      - name: Check the workaround block still exists
+        id: present
         run: |
           set -euo pipefail
-          open_json="$(gh pr list --state open \
-            --json number,title,headRefName \
-            --jq '[.[] | select(
-                     (.title | startswith("chore: remove dead mutter-pin workaround"))
-                     or (.headRefName | startswith("chore/remove-dead-workaround"))
-                   )]')"
-          count="$(echo "${open_json}" | jq 'length')"
-          if [ "${count}" -gt 0 ]; then
-            echo "An open cleanup PR already exists; skipping."
-            echo "${open_json}" | jq -r '.[] | "  #\(.number) \(.title)"'
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
+          if grep -q 'mutter_pin_needed' build_files/common.sh; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "mutter-pin block already absent; nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # Hand the actual edit + PR to the Claude Code GitHub Action. Its prompt is
-      # tightly scoped: delete ONLY the fenced mutter-pin block and its two helper
-      # functions, leave the rest of common.sh byte-for-byte untouched, and open a
-      # PR (no merge). Requires the CLAUDE_CODE_OAUTH_TOKEN secret documented above.
-      - name: Remove dead workaround and open PR (Claude)
-        if: steps.existing.outputs.skip == 'false'
+      # Hand ONLY the edit to the Claude Code Action: delete the fenced mutter-pin
+      # block and its two helper functions, change nothing else, and LEAVE the
+      # result in the working tree. It is given no git/gh tools and told not to
+      # commit or open a PR, so the deterministic step below is what actually lands
+      # the change. Requires the CLAUDE_CODE_OAUTH_TOKEN secret documented above.
+      - name: Remove dead workaround (Claude edits only)
+        if: steps.present.outputs.skip == 'false'
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -134,8 +125,9 @@ jobs:
             Detected inactive workaround name(s): ${{ needs.detect.outputs.names }}
             Confirmed from build run id(s): ${{ needs.detect.outputs.run_ids }}
 
-            TASK -- remove ONLY the dead "mutter-pin" workaround from
-            build_files/common.sh, making no other change:
+            TASK -- edit build_files/common.sh to remove ONLY the dead "mutter-pin"
+            workaround, making no other change. Do NOT commit, do NOT push, and do
+            NOT open a pull request; just leave the edited file in the working tree.
 
             1. Delete the entire fenced MUTTER PIN block. It begins at the header
                comment line that starts with "# ### MUTTER PIN" (and its preceding
@@ -143,29 +135,48 @@ jobs:
                header banner for "# ### REALTIME TOOLS" (delete up to but NOT
                including that REALTIME TOOLS "# =====" banner line). This region
                includes the long explanatory comment, the `MUTTER_GOOD=...`
-               assignment, and the whole `if ! mutter_pin_needed; then ... fi`
-               construct.
-            2. Also delete the two helper functions defined for this workaround:
-               `mutter_pin_needed` and `rpm_label_gt` (including their leading
-               doc comments), wherever they sit inside that block.
-            3. Do NOT modify ANY other line of common.sh. Do not touch the
-               PACKAGES, REALTIME TOOLS, EXTRA TOOLS, NTSYNC, or UDEV sections, the
-               shebang, set -euxo, or the lib.sh sourcing. The file must still be a
-               valid bash script (run `bash -n build_files/common.sh`).
-            4. Do NOT touch any other file in the repo, and do NOT change this
+               assignment, the whole `if ! mutter_pin_needed; then ... fi`
+               construct, and the two helper functions `mutter_pin_needed` and
+               `rpm_label_gt` (with their leading doc comments), which sit inside it.
+            2. Do NOT modify ANY other line of common.sh. Do not touch the PACKAGES,
+               REALTIME TOOLS, EXTRA TOOLS, NTSYNC, or UDEV sections, the shebang,
+               set -euxo, or the lib.sh sourcing. The file must still be a valid bash
+               script (run `bash -n build_files/common.sh`).
+            3. Do NOT touch any other file in the repo, and do NOT change this
                workflow or its detection script.
-
-            Then open a pull request (do NOT merge it):
-              * branch name: chore/remove-dead-workaround-mutter-pin
-              * title: chore: remove dead mutter-pin workaround (upstream resolved)
-              * body: explain that build_files/common.sh printed
-                "WORKAROUND-INACTIVE: mutter-pin" on the last two consecutive
-                successful builds (reference the run id(s) above), so the pin is no
-                longer needed and the block plus its helper functions were removed.
-                Note that a human should review and merge.
           claude_args: |
-            --allowedTools "Read,Edit,Bash(bash -n:*),Bash(git:*),Bash(gh pr create:*)"
+            --allowedTools "Read,Edit,Bash(bash -n:*)"
+
+      # Deterministic commit: verify Claude removed the block, did not over-delete,
+      # and left a valid script touching only common.sh, then commit straight to the
+      # branch and push. Any botched edit ABORTS instead of landing a bad commit --
+      # no human reviews this, so the gates do.
+      - name: Commit and push the removal
+        if: steps.present.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          if grep -q 'mutter_pin_needed' build_files/common.sh; then
+            echo "FATAL: mutter-pin guard still present; Claude did not remove it. Not committing."; exit 1
+          fi
+          if ! grep -q 'REALTIME TOOLS' build_files/common.sh; then
+            echo "FATAL: REALTIME TOOLS section is gone; the edit over-deleted. Not committing."; exit 1
+          fi
+          bash -n build_files/common.sh
+          if git diff --quiet -- build_files/common.sh; then
+            echo "No change produced; nothing to commit."; exit 0
+          fi
+          changed="$(git diff --name-only)"
+          if [ "${changed}" != "build_files/common.sh" ]; then
+            echo "FATAL: unexpected tracked files changed:"; printf '%s\n' "${changed}"; exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add build_files/common.sh
+          git commit \
+            -m "chore: remove dead mutter-pin workaround (upstream resolved)" \
+            -m "common.sh printed WORKAROUND-INACTIVE: ${{ needs.detect.outputs.names }} on the last consecutive successful builds (runs ${{ needs.detect.outputs.run_ids }}); the pin and its helper functions are now removed automatically."
+          git push origin HEAD
 
       - name: Nothing to do
-        if: steps.existing.outputs.skip == 'true'
-        run: echo "Open cleanup PR already exists; no new PR created."
+        if: steps.present.outputs.skip == 'true'
+        run: echo "Workaround block already absent; no commit made."
