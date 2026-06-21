@@ -8,17 +8,12 @@ name: Cleanup dead workarounds
 #   verdict (the single source of truth -- it never re-implements the predicate),
 #   and once a workaround has been inactive on the last two consecutive successful
 #   builds it deletes the dead code and commits it straight to the default branch
-#   (no PR, no human approval). The edit itself is done by the Claude Code Action.
+#   (no PR, no human approval). The removal is a deterministic awk delete of the
+#   fenced block; no Claude / API token is involved.
 #
-# REQUIRED REPO SECRET
-#   CLAUDE_CODE_OAUTH_TOKEN -- a Claude Code subscription token (Pro/Max). Generate
-#                        it locally in an authenticated Claude Code with
-#                        `claude setup-token`, then paste it under
-#                        Settings > Secrets and variables > Actions. The Claude Code
-#                        Action runs the removal edit on your subscription, so there
-#                        is no separate API billing. Without it the commit-removal
-#                        job fails fast; detection still runs harmlessly.
-#   (GITHUB_TOKEN is provided automatically; no secret needed for it.)
+# SECRETS
+#   None beyond the auto-provided GITHUB_TOKEN (used to read run logs and to push
+#   the removal commit). Nothing to add.
 
 # Triggers:
 #   * schedule -> weekly sweep
@@ -106,72 +101,48 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # Hand ONLY the edit to the Claude Code Action: delete the fenced mutter-pin
-      # block and its two helper functions, change nothing else, and LEAVE the
-      # result in the working tree. It is given no git/gh tools and told not to
-      # commit or open a PR, so the deterministic step below is what actually lands
-      # the change. Requires the CLAUDE_CODE_OAUTH_TOKEN secret documented above.
-      - name: Remove dead workaround (Claude edits only)
-        if: steps.present.outputs.skip == 'false'
-        uses: anthropics/claude-code-action@v1
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          prompt: |
-            A temporary build workaround has gone dead: the image build's own guard
-            now prints the inactivity marker on the last two consecutive successful
-            builds, so the workaround code is safe to delete.
-
-            Detected inactive workaround name(s): ${{ needs.detect.outputs.names }}
-            Confirmed from build run id(s): ${{ needs.detect.outputs.run_ids }}
-
-            TASK -- edit build_files/common.sh to remove ONLY the dead "mutter-pin"
-            workaround, making no other change. Do NOT commit, do NOT push, and do
-            NOT open a pull request; just leave the edited file in the working tree.
-
-            1. Delete the entire fenced MUTTER PIN block. It begins at the header
-               comment line that starts with "# ### MUTTER PIN" (and its preceding
-               "# =====" banner line) and ends immediately BEFORE the next section
-               header banner for "# ### REALTIME TOOLS" (delete up to but NOT
-               including that REALTIME TOOLS "# =====" banner line). This region
-               includes the long explanatory comment, the `MUTTER_GOOD=...`
-               assignment, the whole `if ! mutter_pin_needed; then ... fi`
-               construct, and the two helper functions `mutter_pin_needed` and
-               `rpm_label_gt` (with their leading doc comments), which sit inside it.
-            2. Do NOT modify ANY other line of common.sh. Do not touch the PACKAGES,
-               REALTIME TOOLS, EXTRA TOOLS, NTSYNC, or UDEV sections, the shebang,
-               set -euxo, or the lib.sh sourcing. The file must still be a valid bash
-               script (run `bash -n build_files/common.sh`).
-            3. Do NOT touch any other file in the repo, and do NOT change this
-               workflow or its detection script.
-          claude_args: |
-            --allowedTools "Read,Edit,Bash(bash -n:*)"
-
-      # Deterministic commit: verify Claude removed the block, did not over-delete,
-      # and left a valid script touching only common.sh, then commit straight to the
-      # branch and push. Any botched edit ABORTS instead of landing a bad commit --
-      # no human reviews this, so the gates do.
-      - name: Commit and push the removal
+      # Deterministic removal + commit. The mutter-pin workaround is one contiguous
+      # fenced section: the "# ### MUTTER PIN" banner+header, its explanatory
+      # comment, the two helper functions, and the if/else, ending right before the
+      # "# ### REALTIME TOOLS" banner. We cut exactly that line range with awk (after
+      # asserting the markers are unique, ordered, and banner-fenced), then gate the
+      # result (guard gone, REALTIME TOOLS still present, bash -n valid, only
+      # common.sh changed) before committing as github-actions[bot] and pushing. A
+      # botched cut ABORTS instead of landing a bad commit -- no human reviews this,
+      # so the gates do.
+      - name: Remove the dead block and commit
         if: steps.present.outputs.skip == 'false'
         run: |
           set -euo pipefail
-          if grep -q 'mutter_pin_needed' build_files/common.sh; then
-            echo "FATAL: mutter-pin guard still present; Claude did not remove it. Not committing."; exit 1
-          fi
-          if ! grep -q 'REALTIME TOOLS' build_files/common.sh; then
-            echo "FATAL: REALTIME TOOLS section is gone; the edit over-deleted. Not committing."; exit 1
-          fi
-          bash -n build_files/common.sh
-          if git diff --quiet -- build_files/common.sh; then
-            echo "No change produced; nothing to commit."; exit 0
-          fi
+          f=build_files/common.sh
+
+          # Each marker must appear exactly once, in order.
+          [ "$(grep -cF '# ### MUTTER PIN' "$f")" = 1 ] || { echo "FATAL: '# ### MUTTER PIN' not found exactly once"; exit 1; }
+          [ "$(grep -cF '# ### REALTIME TOOLS' "$f")" = 1 ] || { echo "FATAL: '# ### REALTIME TOOLS' not found exactly once"; exit 1; }
+          start="$(grep -nF '# ### MUTTER PIN' "$f" | head -1 | cut -d: -f1)"
+          end="$(grep -nF '# ### REALTIME TOOLS' "$f" | head -1 | cut -d: -f1)"
+          [ "$start" -lt "$end" ] || { echo "FATAL: section order wrong (start=$start end=$end)"; exit 1; }
+
+          # The line directly above each header must be its "# ====" banner, so the
+          # cut range is exactly [MUTTER banner .. line before REALTIME banner].
+          awk -v n="$((start - 1))" 'NR == n' "$f" | grep -q '^# ====' || { echo "FATAL: no banner above MUTTER PIN"; exit 1; }
+          awk -v n="$((end - 1))" 'NR == n' "$f" | grep -q '^# ====' || { echo "FATAL: no banner above REALTIME TOOLS"; exit 1; }
+
+          # Delete lines [start-1 .. end-2]; the REALTIME banner (end-1) and onward stay.
+          awk -v a="$((start - 1))" -v b="$((end - 2))" 'NR < a || NR > b' "$f" > "$f.tmp"
+          mv "$f.tmp" "$f"
+
+          # Gates: cut worked, nothing over-deleted, still valid, only this file.
+          if grep -q 'mutter_pin_needed' "$f"; then echo "FATAL: guard still present after cut"; exit 1; fi
+          if ! grep -q 'REALTIME TOOLS' "$f"; then echo "FATAL: REALTIME TOOLS gone; the cut over-deleted"; exit 1; fi
+          bash -n "$f"
+          if git diff --quiet -- "$f"; then echo "No change produced; nothing to commit."; exit 0; fi
           changed="$(git diff --name-only)"
-          if [ "${changed}" != "build_files/common.sh" ]; then
-            echo "FATAL: unexpected tracked files changed:"; printf '%s\n' "${changed}"; exit 1
-          fi
+          [ "$changed" = "$f" ] || { echo "FATAL: unexpected tracked files changed:"; printf '%s\n' "$changed"; exit 1; }
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add build_files/common.sh
+          git add "$f"
           git commit \
             -m "chore: remove dead mutter-pin workaround (upstream resolved)" \
             -m "common.sh printed WORKAROUND-INACTIVE: ${{ needs.detect.outputs.names }} on the last consecutive successful builds (runs ${{ needs.detect.outputs.run_ids }}); the pin and its helper functions are now removed automatically."
