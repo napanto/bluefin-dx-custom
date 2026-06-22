@@ -42,7 +42,8 @@ jobs:
     name: Detect dead workarounds
     runs-on: ubuntu-24.04
     permissions:
-      contents: read # read repo + read Actions run logs via gh, nothing more
+      contents: read # read repo
+      actions: read # read Actions run logs via gh (private repo: gh run list/view need this)
     outputs:
       inactive: ${{ steps.scan.outputs.inactive }}
       names: ${{ steps.scan.outputs.names }}
@@ -87,56 +88,87 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Idempotency: if a previous sweep already deleted the block (but the builds
-      # we sampled still carried the marker), there is nothing to do. Detect by the
-      # ABSENCE of the guard function, not by any PR state.
+      # Idempotency: if a previous sweep already deleted every flagged block (but the
+      # builds we sampled still carried the marker), there is nothing to do. Detect by
+      # the ABSENCE of every flagged "# WORKAROUND-BEGIN: <name>" fence, not by any PR
+      # state. Skip only if NONE of the flagged names still has a BEGIN fence present.
       - name: Check the workaround block still exists
         id: present
+        env:
+          NAMES: ${{ needs.detect.outputs.names }}
         run: |
           set -euo pipefail
-          if grep -q 'mutter_pin_needed' build_files/common.sh; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "mutter-pin block already absent; nothing to do."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+          f=build_files/common.sh
+          skip=true
+          IFS=',' read -ra arr <<< "${NAMES}"
+          for name in "${arr[@]}"; do
+            [ -n "${name}" ] || continue
+            if grep -qxF "# WORKAROUND-BEGIN: ${name}" "$f"; then
+              echo "fence present for '${name}'."
+              skip=false
+            else
+              echo "no '# WORKAROUND-BEGIN: ${name}' fence; already removed."
+            fi
+          done
+          if [ "${skip}" = true ]; then
+            echo "All flagged workaround blocks already absent; nothing to do."
           fi
+          echo "skip=${skip}" >> "$GITHUB_OUTPUT"
 
-      # Deterministic removal + commit. The mutter-pin workaround is one contiguous
-      # fenced section: the "# ### MUTTER PIN" banner+header, its explanatory
-      # comment, the two helper functions, and the if/else, ending right before the
-      # "# ### REALTIME TOOLS" banner. We cut exactly that line range with awk (after
-      # asserting the markers are unique, ordered, and banner-fenced), then gate the
-      # result (guard gone, REALTIME TOOLS still present, bash -n valid, only
-      # common.sh changed) before committing as github-actions[bot] and pushing. A
-      # botched cut ABORTS instead of landing a bad commit -- no human reviews this,
-      # so the gates do.
-      - name: Remove the dead block and commit
+      # Deterministic, generic removal + commit. Each removable workaround is wrapped
+      # in exact fence comment lines:
+      #     # WORKAROUND-BEGIN: <name>   ...   # WORKAROUND-END: <name>
+      # For every name detection flagged, IF its BEGIN fence is present we cut the
+      # inclusive [BEGIN..END] range with awk (exact line matches); names whose fence
+      # is already gone are skipped (idempotent). After processing all names we gate
+      # the result (something changed, bash -n valid, ONLY common.sh changed) before
+      # committing as github-actions[bot] and pushing. A botched cut ABORTS instead of
+      # landing a bad commit -- no human reviews this, so the gates do.
+      - name: Remove the dead block(s) and commit
         if: steps.present.outputs.skip == 'false'
+        env:
+          NAMES: ${{ needs.detect.outputs.names }}
+          RUN_IDS: ${{ needs.detect.outputs.run_ids }}
         run: |
           set -euo pipefail
           f=build_files/common.sh
 
-          # Each marker must appear exactly once, in order.
-          [ "$(grep -cF '# ### MUTTER PIN' "$f")" = 1 ] || { echo "FATAL: '# ### MUTTER PIN' not found exactly once"; exit 1; }
-          [ "$(grep -cF '# ### REALTIME TOOLS' "$f")" = 1 ] || { echo "FATAL: '# ### REALTIME TOOLS' not found exactly once"; exit 1; }
-          start="$(grep -nF '# ### MUTTER PIN' "$f" | head -1 | cut -d: -f1)"
-          end="$(grep -nF '# ### REALTIME TOOLS' "$f" | head -1 | cut -d: -f1)"
-          [ "$start" -lt "$end" ] || { echo "FATAL: section order wrong (start=$start end=$end)"; exit 1; }
+          removed=""
+          IFS=',' read -ra arr <<< "${NAMES}"
+          for name in "${arr[@]}"; do
+            [ -n "${name}" ] || continue
+            b="# WORKAROUND-BEGIN: ${name}"
+            e="# WORKAROUND-END: ${name}"
+            # Skip names whose BEGIN fence isn't present (already removed / idempotent).
+            if ! grep -qxF "${b}" "$f"; then
+              echo "no fence for '${name}'; skipping."
+              continue
+            fi
+            # The fences must be unique and ordered, or we refuse to cut blindly.
+            [ "$(grep -cxF "${b}" "$f")" = 1 ] || { echo "FATAL: '${b}' not found exactly once"; exit 1; }
+            [ "$(grep -cxF "${e}" "$f")" = 1 ] || { echo "FATAL: '${e}' not found exactly once"; exit 1; }
+            sb="$(grep -nxF "${b}" "$f" | head -1 | cut -d: -f1)"
+            se="$(grep -nxF "${e}" "$f" | head -1 | cut -d: -f1)"
+            [ "$sb" -lt "$se" ] || { echo "FATAL: fence order wrong for '${name}' (begin=$sb end=$se)"; exit 1; }
+            # Delete the inclusive [BEGIN..END] range by exact line match.
+            awk -v b="${b}" -v e="${e}" '$0==b{s=1;next} $0==e{s=0;next} !s' "$f" > "$f.tmp"
+            mv "$f.tmp" "$f"
+            # The cut must have removed both fences.
+            if grep -qxF "${b}" "$f" || grep -qxF "${e}" "$f"; then
+              echo "FATAL: fences for '${name}' still present after cut"; exit 1
+            fi
+            removed="${removed:+${removed}, }${name}"
+            echo "removed workaround block '${name}'."
+          done
 
-          # The line directly above each header must be its "# ====" banner, so the
-          # cut range is exactly [MUTTER banner .. line before REALTIME banner].
-          awk -v n="$((start - 1))" 'NR == n' "$f" | grep -q '^# ====' || { echo "FATAL: no banner above MUTTER PIN"; exit 1; }
-          awk -v n="$((end - 1))" 'NR == n' "$f" | grep -q '^# ====' || { echo "FATAL: no banner above REALTIME TOOLS"; exit 1; }
+          # If no fence was actually present (all skipped), there is nothing to commit.
+          if git diff --quiet -- "$f"; then
+            echo "No change produced; nothing to commit."
+            exit 0
+          fi
 
-          # Delete lines [start-1 .. end-2]; the REALTIME banner (end-1) and onward stay.
-          awk -v a="$((start - 1))" -v b="$((end - 2))" 'NR < a || NR > b' "$f" > "$f.tmp"
-          mv "$f.tmp" "$f"
-
-          # Gates: cut worked, nothing over-deleted, still valid, only this file.
-          if grep -q 'mutter_pin_needed' "$f"; then echo "FATAL: guard still present after cut"; exit 1; fi
-          if ! grep -q 'REALTIME TOOLS' "$f"; then echo "FATAL: REALTIME TOOLS gone; the cut over-deleted"; exit 1; fi
+          # Gates: still valid bash, and ONLY this file changed.
           bash -n "$f"
-          if git diff --quiet -- "$f"; then echo "No change produced; nothing to commit."; exit 0; fi
           changed="$(git diff --name-only)"
           [ "$changed" = "$f" ] || { echo "FATAL: unexpected tracked files changed:"; printf '%s\n' "$changed"; exit 1; }
 
@@ -144,10 +176,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "$f"
           git commit \
-            -m "chore: remove dead mutter-pin workaround (upstream resolved)" \
-            -m "common.sh printed WORKAROUND-INACTIVE: ${{ needs.detect.outputs.names }} on the last consecutive successful builds (runs ${{ needs.detect.outputs.run_ids }}); the pin and its helper functions are now removed automatically."
+            -m "chore: remove dead workaround(s): ${removed} (upstream resolved)" \
+            -m "common.sh printed WORKAROUND-INACTIVE for [${removed}] on the last consecutive successful builds (runs ${RUN_IDS}); the fenced block(s) are now removed automatically."
           git push origin HEAD
 
       - name: Nothing to do
         if: steps.present.outputs.skip == 'true'
-        run: echo "Workaround block already absent; no commit made."
+        run: echo "All flagged workaround blocks already absent; no commit made."

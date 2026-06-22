@@ -54,6 +54,7 @@ dnf -y install --setopt=install_weak_deps=False \
     util-linux \
     wireshark
 
+# WORKAROUND-BEGIN: mutter-pin
 # ===========================================================================
 # ### MUTTER PIN -- TEMPORARY workaround for the gnome-shell-49.5-100*gnomeqr crash
 # ===========================================================================
@@ -188,6 +189,7 @@ else
     fi
     echo "mutter pin OK: all of [${MUTTER_PKGS[*]}] at ${MUTTER_GOOD}, versionlocked (TEMP workaround)"
 fi
+# WORKAROUND-END: mutter-pin
 
 # ===========================================================================
 # ### REALTIME TOOLS: realtime-setup, tuna (ALL variants)
@@ -283,6 +285,7 @@ echo "ntsync-autoload installed (inert on kernels < 6.14: el<N> 6.12 stock/rt)"
 test -f /usr/lib/udev/rules.d/99-cie-acr122u.rules \
     || { echo "FATAL: 99-cie-acr122u.rules not present (Containerfile COPY missing)"; exit 1; }
 
+# WORKAROUND-BEGIN: motd-fix
 # ===========================================================================
 # ### MOTD FIX -- repair the base's broken ublue-motd -> umotd migration
 # ===========================================================================
@@ -302,18 +305,32 @@ test -f /usr/lib/udev/rules.d/99-cie-acr122u.rules \
 # gated on ~/.config/no-show-user-motd (the sed below then matches nothing), OR
 # removes the dead ublue-motd.sh. The step is idempotent and SELF-DISABLING --
 # if upstream fixes it first, both actions quietly become no-ops.
-echo "--- motd fix: gating umotd.sh on no-show-user-motd, dropping dead ublue-motd.sh (workaround for base ublue-motd -> umotd migration) ---"
-# 1. Gate umotd.sh -- ONLY rewrite the bare unconditional `umotd` line; if the
-#    file is missing, or already gated (ours or an upstream fix), this matches
-#    nothing and is a no-op.
-if [ -e /etc/profile.d/umotd.sh ]; then
-    # $HOME must stay literal in the rewritten line (expanded at shell login,
-    # not at build time), and \& must stay literal for sed -- so single-quote it.
-    # shellcheck disable=SC2016
-    sed -i 's|^umotd$|[ ! -e "$HOME"/.config/no-show-user-motd ] \&\& umotd|' /etc/profile.d/umotd.sh
+# Decide whether this fix is still needed by inspecting the BASE state (common.sh
+# runs after the base files are in place). The workaround is INACTIVE (upstream
+# resolved) iff BOTH hold:
+#   1. /etc/profile.d/umotd.sh carries NO bare unconditional `umotd` line (the base
+#      now ships it already gated, OR the file is gone), AND
+#   2. the dead old hook /etc/profile.d/ublue-motd.sh no longer exists.
+# When inactive we print the marker and do nothing; a cleanup job greps the marker
+# to delete this whole fenced block. Otherwise we apply the existing fix. Either
+# path is idempotent.
+if ! grep -qx 'umotd' /etc/profile.d/umotd.sh 2>/dev/null && [ ! -e /etc/profile.d/ublue-motd.sh ]; then
+    echo "WORKAROUND-INACTIVE: motd-fix (umotd.sh already gated/absent and ublue-motd.sh gone; upstream resolved, this block is safe to delete)"
+else
+    echo "--- motd fix: gating umotd.sh on no-show-user-motd, dropping dead ublue-motd.sh (workaround for base ublue-motd -> umotd migration) ---"
+    # 1. Gate umotd.sh -- ONLY rewrite the bare unconditional `umotd` line; if the
+    #    file is missing, or already gated (ours or an upstream fix), this matches
+    #    nothing and is a no-op.
+    if [ -e /etc/profile.d/umotd.sh ]; then
+        # $HOME must stay literal in the rewritten line (expanded at shell login,
+        # not at build time), and \& must stay literal for sed -- so single-quote it.
+        # shellcheck disable=SC2016
+        sed -i 's|^umotd$|[ ! -e "$HOME"/.config/no-show-user-motd ] \&\& umotd|' /etc/profile.d/umotd.sh
+    fi
+    # 2. Remove the broken leftover old hook (no-op if already gone).
+    rm -f /etc/profile.d/ublue-motd.sh
 fi
-# 2. Remove the broken leftover old hook (no-op if already gone).
-rm -f /etc/profile.d/ublue-motd.sh
+# WORKAROUND-END: motd-fix
 
 dnf clean all
 echo "=== common.sh done ==="
