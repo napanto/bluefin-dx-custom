@@ -165,21 +165,27 @@ test -f /usr/lib/udev/rules.d/99-cie-acr122u.rules \
 # We operate on /etc (the image ships these files): (1) gate umotd.sh on the
 # toggle file, and (2) remove the dead old hook.
 #
-# REMOVAL TRIGGER: drop this whole block once the base ships umotd.sh ALREADY
-# gated on ~/.config/no-show-user-motd (the sed below then matches nothing), OR
-# removes the dead ublue-motd.sh. The step is idempotent and SELF-DISABLING --
-# if upstream fixes it first, both actions quietly become no-ops.
+# REMOVAL TRIGGER: drop this whole block once the base ships the WORKING native
+# umotd toggle. The real upstream fix (projectbluefin/common) (a) ships
+# /etc/umotd/config.json so `umotd toggle` works (issue #654, fixed 2026-06-13),
+# (b) repointed the `toggle-user-motd` just recipe at `umotd toggle`, and (c)
+# removed the dead /etc/profile.d/ublue-motd.sh hook. NOTE the fixed base KEEPS
+# umotd.sh as the bare single line `umotd` (the umotd binary self-gates on its own
+# config), so "umotd.sh no longer bare" is NOT an upstream-resolved signal and must
+# not be used here. Our gating + rm are only needed while the base is still in the
+# OLD broken state, and become redundant once the native toggle works.
 # Decide whether this fix is still needed by inspecting the BASE state (common.sh
 # runs after the base files are in place). The workaround is INACTIVE (upstream
-# resolved) iff BOTH hold:
-#   1. /etc/profile.d/umotd.sh carries NO bare unconditional `umotd` line (the base
-#      now ships it already gated, OR the file is gone), AND
+# resolved, safe to delete) iff BOTH hold:
+#   1. /etc/umotd/config.json EXISTS (=> `umotd toggle` works natively), AND
 #   2. the dead old hook /etc/profile.d/ublue-motd.sh no longer exists.
+# If either fails (config.json missing OR ublue-motd.sh still present) the base is
+# still in the old/partly-broken state, so we stay ACTIVE and apply the fix.
 # When inactive we print the marker and do nothing; a cleanup job greps the marker
 # to delete this whole fenced block. Otherwise we apply the existing fix. Either
 # path is idempotent.
-if ! grep -qx 'umotd' /etc/profile.d/umotd.sh 2>/dev/null && [ ! -e /etc/profile.d/ublue-motd.sh ]; then
-    echo "WORKAROUND-INACTIVE: motd-fix (umotd.sh already gated/absent and ublue-motd.sh gone; upstream resolved, this block is safe to delete)"
+if [ -e /etc/umotd/config.json ] && [ ! -e /etc/profile.d/ublue-motd.sh ]; then
+    echo "WORKAROUND-INACTIVE: motd-fix (/etc/umotd/config.json present and ublue-motd.sh gone; upstream umotd toggle works, this block is safe to delete)"
 else
     echo "--- motd fix: gating umotd.sh on no-show-user-motd, dropping dead ublue-motd.sh (workaround for base ublue-motd -> umotd migration) ---"
     # 1. Gate umotd.sh -- ONLY rewrite the bare unconditional `umotd` line; if the
