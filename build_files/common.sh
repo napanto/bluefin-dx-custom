@@ -283,5 +283,37 @@ echo "ntsync-autoload installed (inert on kernels < 6.14: el<N> 6.12 stock/rt)"
 test -f /usr/lib/udev/rules.d/99-cie-acr122u.rules \
     || { echo "FATAL: 99-cie-acr122u.rules not present (Containerfile COPY missing)"; exit 1; }
 
+# ===========================================================================
+# ### MOTD FIX -- repair the base's broken ublue-motd -> umotd migration
+# ===========================================================================
+# WORKAROUND for a half-finished migration in the base (ublue-os bluefin-dx, via
+# projectbluefin/common) from the old `ublue-motd` to the new `umotd`. The base
+# ships /etc/profile.d/umotd.sh as the single UNCONDITIONAL line `umotd`, so it
+# ignores ~/.config/no-show-user-motd -- `ujust toggle-user-motd` (which only
+# touches that file) can no longer silence the user-motd, and it prints on every
+# shell. The base ALSO still ships the old /etc/profile.d/ublue-motd.sh (+
+# /usr/bin/ublue-motd) even though /usr/share/ublue-os/motd/ (which ublue-motd
+# sources, e.g. env.sh) was deleted, so the old hook errors if it ever runs.
+#
+# We operate on /etc (the image ships these files): (1) gate umotd.sh on the
+# toggle file, and (2) remove the dead old hook.
+#
+# REMOVAL TRIGGER: drop this whole block once the base ships umotd.sh ALREADY
+# gated on ~/.config/no-show-user-motd (the sed below then matches nothing), OR
+# removes the dead ublue-motd.sh. The step is idempotent and SELF-DISABLING --
+# if upstream fixes it first, both actions quietly become no-ops.
+echo "--- motd fix: gating umotd.sh on no-show-user-motd, dropping dead ublue-motd.sh (workaround for base ublue-motd -> umotd migration) ---"
+# 1. Gate umotd.sh -- ONLY rewrite the bare unconditional `umotd` line; if the
+#    file is missing, or already gated (ours or an upstream fix), this matches
+#    nothing and is a no-op.
+if [ -e /etc/profile.d/umotd.sh ]; then
+    # $HOME must stay literal in the rewritten line (expanded at shell login,
+    # not at build time), and \& must stay literal for sed -- so single-quote it.
+    # shellcheck disable=SC2016
+    sed -i 's|^umotd$|[ ! -e "$HOME"/.config/no-show-user-motd ] \&\& umotd|' /etc/profile.d/umotd.sh
+fi
+# 2. Remove the broken leftover old hook (no-op if already gone).
+rm -f /etc/profile.d/ublue-motd.sh
+
 dnf clean all
 echo "=== common.sh done ==="
