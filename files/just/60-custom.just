@@ -39,6 +39,16 @@ vr-setup:
         envision envision-monado envision-xrizer git git-lfs \
         mesa-vulkan-drivers mesa-dri-drivers vulkan-tools vulkan-loader
 
+    # Path C (Envision) build deps -- Envision COMPILES Monado + xrizer from
+    # source, and git-main Monado needs more than the envision-* metapackages
+    # pull. This is the tested set from the upstream envision-oci Containerfile.
+    echo ":: Installing Envision build dependencies (Path C source builds)"
+    distrobox enter vr -- sudo dnf install -y \
+        @development-tools \
+        openxr-libs openvr-api libuvc openhmd opencv onnxruntime librealsense opencv-video eigen3-devel \
+        bc boost-devel bzip2-devel libepoxy-devel libxkbcommon-devel yaml-cpp-devel ccache mold sqlite-devel \
+        onnxruntime-devel fmt-devel glew-devel gtest-devel jq lz4-devel tbb-devel
+
     # --- Steam + Proton tooling (Flatpak, on the host) --------------------
     echo ":: Installing Steam + Proton tooling (Flatpak)"
     flatpak install -y flathub \
