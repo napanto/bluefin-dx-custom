@@ -116,6 +116,19 @@ rpm -q realtime-setup tuned-profiles-realtime >/dev/null \
     || { echo "FATAL: realtime-setup/tuned-profiles-realtime not installed"; exit 1; }
 rm -f /etc/yum.repos.d/_centos-rt-tools.repo
 
+# realtime-setup ships /etc/security/limits.d/realtime.conf granting the @realtime
+# group rtprio 99 / memlock unlimited / nice -20, but NO sysusers entry to create
+# that group -- so out of the box the group is missing and those limits are dead
+# (only rtkit gets a sysusers entry). Ship the sysusers entry so 'realtime' exists
+# on every deploy; users join it (e.g. via `ujust vr-setup`) to actually get
+# realtime scheduling -- Monado needs it for smooth VR frametimes / reprojection.
+cat > /usr/lib/sysusers.d/20-realtime-group.conf <<'RTEOF'
+# Create the 'realtime' group so realtime-setup's @realtime limits apply.
+g realtime -
+RTEOF
+test -f /usr/lib/sysusers.d/20-realtime-group.conf \
+    || { echo "FATAL: failed to write realtime-group sysusers entry"; exit 1; }
+
 # ===========================================================================
 # ### EXTRA TOOLS (Fedora-only): nicstat, tiptop, schedtool
 # ===========================================================================

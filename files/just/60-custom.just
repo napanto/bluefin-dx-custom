@@ -23,7 +23,18 @@ vr-setup:
 
     # --- Fedora 'vr' distrobox --------------------------------------------
     echo ":: Creating the Fedora 'vr' distrobox (Monado runtime lives here)"
-    distrobox create --name vr --image registry.fedoraproject.org/fedora:latest --yes || true
+    # Realtime: Monado wants RT scheduling for smooth frametimes + reprojection.
+    # realtime-setup ships the @realtime rtprio limits on the host (the image also
+    # creates the 'realtime' group via sysusers); ensure you're in the group, then
+    # pass --ulimit rtprio into the box. The --ulimit only succeeds once your
+    # session actually has the raised hard limit, i.e. AFTER a re-login.
+    getent group realtime >/dev/null || sudo groupadd -r realtime
+    id -nG | grep -qw realtime || { sudo usermod -aG realtime "$USER"; \
+        echo "!! Added $USER to 'realtime' -- LOG OUT and back in, then re-run 'ujust vr-setup'."; }
+    RT_FLAGS=""; [ "$(ulimit -Hr 2>/dev/null || echo 0)" -gt 0 ] && \
+        RT_FLAGS="--cap-add SYS_NICE --ulimit rtprio=99 --ulimit memlock=-1"
+    distrobox create --name vr --image registry.fedoraproject.org/fedora:latest --yes \
+        ${RT_FLAGS:+--additional-flags "$RT_FLAGS"} || true
     distrobox enter vr -- true   # first-run init
 
     # --- VR runtime: all pre-built, stock Fedora --------------------------
