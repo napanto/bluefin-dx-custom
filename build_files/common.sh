@@ -129,6 +129,25 @@ RTEOF
 test -f /usr/lib/sysusers.d/20-realtime-group.conf \
     || { echo "FATAL: failed to write realtime-group sysusers entry"; exit 1; }
 
+# The @realtime group above only covers pam_limits (PAM login sessions). The
+# graphical/terminal session is run by systemd --user, which IGNORES pam_limits
+# and uses its own DefaultLimit*. So interactive processes (e.g. podman creating
+# the `vr` distrobox with --ulimit rtprio, which Monado needs for RT scheduling)
+# stay capped at 0 unless we ALSO raise the systemd RT limits. Set them on both
+# the system manager (so user@.service inherits the headroom) and the user
+# manager (so the user's session processes actually get it).
+mkdir -p /usr/lib/systemd/system.conf.d /usr/lib/systemd/user.conf.d
+cat > /usr/lib/systemd/system.conf.d/20-realtime.conf <<'RTEOF'
+[Manager]
+DefaultLimitRTPRIO=99
+DefaultLimitMEMLOCK=infinity
+RTEOF
+cat > /usr/lib/systemd/user.conf.d/20-realtime.conf <<'RTEOF'
+[Manager]
+DefaultLimitRTPRIO=99
+DefaultLimitMEMLOCK=infinity
+RTEOF
+
 # ===========================================================================
 # ### EXTRA TOOLS (Fedora-only): nicstat, tiptop, schedtool
 # ===========================================================================
