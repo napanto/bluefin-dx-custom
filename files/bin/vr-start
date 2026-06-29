@@ -34,6 +34,7 @@ echo "  -> the Reverb G2 display lights up in a few seconds; put the headset on 
 setsid bash -c "exec distrobox enter '$BOX' -- bash -lc '
     export AMD_VULKAN_ICD=RADV
     export VIT_SYSTEM_LIBRARY_PATH=/usr/lib64/libbasalt.so
+    export WMR_HANDTRACKING=false   # camera hand-tracking ONNX model is not packaged; leaving it on aborts Monado
     exec monado-service'" >"$LOGF" 2>&1 </dev/null &
 disown 2>/dev/null || true
 sleep 2

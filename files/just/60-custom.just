@@ -29,11 +29,14 @@ vr-setup:
     # --- VR runtime: all pre-built, stock Fedora --------------------------
     # monado + basalt-monado(-devel)  -> runtime + 6DOF SLAM (Path A, the default)
     # opencomposite                   -> OpenVR layer for games (sim-racing)
-    # envision + envision-monado/xrizer -> optional GUI orchestrator (Path C)
+    # envision + envision-monado/xrizer -> optional GUI orchestrator (Path C); the
+    #   -monado/-xrizer subpackages pull the BUILD deps so Envision compiles them.
+    # git + git-lfs                   -> Envision clones the Monado/xrizer sources
+    #   it builds (Envision flags "Missing dependencies: git" without them).
     echo ":: Installing the Fedora VR stack inside the box"
     distrobox enter vr -- sudo dnf install -y \
         monado basalt-monado basalt-monado-devel opencomposite \
-        envision envision-monado envision-xrizer \
+        envision envision-monado envision-xrizer git git-lfs \
         mesa-vulkan-drivers mesa-dri-drivers vulkan-tools vulkan-loader
 
     # --- Steam + Proton tooling (Flatpak, on the host) --------------------
