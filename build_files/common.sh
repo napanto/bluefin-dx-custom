@@ -54,6 +54,42 @@ dnf -y install --setopt=install_weak_deps=False \
     util-linux \
     wireshark
 
+# ===========================================================================
+# ### VR / XR (HP Reverb G2 + Monado runtime deps)
+# ===========================================================================
+# Host-side graphics plumbing for the LVRA Monado + xrizer + WayVR stack (the
+# fast-moving runtime -- Envision/Monado/WayVR/motoc -- stays in user space via
+# Homebrew, see the `ujust vr-setup` recipe). Only el10-available packages that
+# are NOT already in the bluefin-dx base are listed here:
+#   vulkan-tools             -- vulkaninfo/vkcube: confirm the RADV ICD + headset.
+#   vulkan-validation-layers -- debug a misbehaving OpenXR/Vulkan render path.
+#   hwloc                    -- lstopo: read NUMA/PCIe topology to pin the
+#                               compositor (pairs with vr-run's numactl logic).
+#
+# Already provided by the base, so do NOT re-add: mesa-vulkan-drivers (RADV ICD),
+# numactl, pipewire-utils, pciutils, usbutils, mesa-dri-drivers, util-linux,
+# kernel-tools, jq, git, curl, wget, unzip and wireplumber.
+#
+# DELIBERATELY OMITTED -- this is el10 / CentOS Stream 10, NOT Fedora, so several
+# Fedora "VR/gaming" staples are both unpackaged here AND irrelevant to the
+# Monado headset render path:
+#   * gamemode, mangohud, gamescope -- NOT in the el10 repos, and they are
+#     flatscreen-gaming QoL (CPU governor tweaks / FPS overlay / nested Wayland
+#     compositor). None of them sit on the Monado headset render path.
+#   * evtest, libva-utils           -- NOT in el10; diagnostics only.
+#   * mesa-va-drivers, mesa-vdpau-drivers -- NOT in el10; these are video-DECODE
+#     acceleration (VA-API/VDPAU), unrelated to the VR render path.
+#   * SDL2                          -- already satisfied by sdl2-compat in the
+#     base; layering the real SDL2 would conflict.
+#   * flatpak-spawn                 -- NOT a host RPM; it ships inside the
+#     flatpak runtimes, so there is nothing to install on the host.
+#   * joystick                      -- superseded on el<N> by linuxconsoletools
+#     (installed above), which OBSOLETES joystick < 1.2.16-1 and already ships
+#     jstest/jscal/evdev-joystick/fftest. Adding it would conflict for no gain.
+dnf -y install --setopt=install_weak_deps=False \
+    vulkan-tools \
+    vulkan-validation-layers \
+    hwloc
 
 # ===========================================================================
 # ### REALTIME TOOLS: realtime-setup, tuna (ALL variants)

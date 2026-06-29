@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+#
+# vr-run -- host-side launch wrapper for the Monado/xrizer VR stack.
+#
+# Pins the RADV Vulkan ICD (avoid an accidental wrong ICD if several exist),
+# nudges the Monado compositor pacing margin for heavy sim/racing frametimes,
+# forces the performance power profile, and -- on this dual-NUMA Threadripper
+# 2950X -- binds CPU + memory to node 0 to cut cross-node main-thread latency.
+#
+# Usage:  vr-run <command> [args...]      e.g.  vr-run %command%  in Steam, or
+#         vr-run envision  /  vr-run <game-launcher>
+set -euo pipefail
+
+export AMD_VULKAN_ICD=RADV
+export U_PACING_COMP_MIN_TIME_MS=8
+
+powerprofilesctl set performance || true
+
+if command -v numactl >/dev/null && numactl --hardware | grep -q "available: 2 nodes"; then
+  exec numactl --cpunodebind=0 --membind=0 "$@"
+else
+  exec "$@"
+fi

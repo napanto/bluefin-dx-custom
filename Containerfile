@@ -53,6 +53,12 @@ COPY files/udev/99-thrustmaster-wheel-perms.rules /usr/lib/udev/rules.d/99-thrus
 COPY files/udev/99-thrustmaster-uaccess.rules     /usr/lib/udev/rules.d/99-thrustmaster-uaccess.rules
 COPY files/udev/99-cie-acr122u.rules              /usr/lib/udev/rules.d/99-cie-acr122u.rules
 
+# VR (HP Reverb G2 / Monado): the `ujust vr-setup` recipe (60-custom.just is the
+# ublue-blessed auto-imported hook) and the `vr-run` launch wrapper. /usr/local is
+# a symlink to runtime-writable /var/usrlocal on bootc, so vr-run lands in /usr/bin.
+COPY files/just/60-custom.just                    /usr/share/ublue-os/just/60-custom.just
+COPY --chmod=0755 files/bin/vr-run                /usr/bin/vr-run
+
 # ============================================================================
 # STEP 1: KERNEL -- set the FINAL kernel + matching -devel + aligned userspace.
 # Must run FIRST so common.sh and hid-tmff2.sh act on the final kernel.
