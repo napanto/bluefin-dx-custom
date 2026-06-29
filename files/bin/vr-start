@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# vr-start -- bring up the Monado VR runtime for the HP Reverb G2.
+#
+# DEFAULT path (pre-built, stock Fedora): monado + basalt-monado (6DOF SLAM)
+# running in the `vr` distrobox, registered as the active OpenXR runtime.
+# Two alternatives are installed in the same box (see the VR doc):
+#   * Envision GUI .......  distrobox enter vr -- envision
+#   * WMR controllers ....  swap in joviatrix/monado-git's monado-constellation
+#   * OpenVR games .......  opencomposite is installed (set up per-game)
+#
+# Monado runs in a container because Bluefin LTS is el10 (glibc 2.39) and the VR
+# stack needs glibc 2.43; the box shares the GPU, headset USB, Wayland and
+# $XDG_RUNTIME_DIR. NOTE: the Reverb G2's panels are OFF until Monado sends its
+# USB activation report, so the headset stays dark until you run this.
+set -euo pipefail
+BOX=vr
+LOGF="${XDG_RUNTIME_DIR:-/tmp}/monado-vr.log"
+
+if ! podman container exists "$BOX" 2>/dev/null; then
+    echo "The '$BOX' distrobox doesn't exist yet. Set it up with:  ujust vr-setup" >&2
+    exit 1
+fi
+if podman exec "$BOX" pgrep -x monado-service >/dev/null 2>&1; then
+    echo "Monado is already running. Use 'vr-stop' first if you want to restart it."
+    exit 0
+fi
+
+# Register Monado as the active OpenXR runtime ($HOME is shared with the box).
+mkdir -p "$HOME/.config/openxr/1"
+ln -sf /usr/share/openxr/1/openxr_monado.json "$HOME/.config/openxr/1/active_runtime.json"
+
+echo "Starting Monado in the '$BOX' box..."
+echo "  -> the Reverb G2 display lights up in a few seconds; put the headset on then."
+setsid bash -c "exec distrobox enter '$BOX' -- bash -lc '
+    export AMD_VULKAN_ICD=RADV
+    export VIT_SYSTEM_LIBRARY_PATH=/usr/lib64/libbasalt.so
+    exec monado-service'" >"$LOGF" 2>&1 </dev/null &
+disown 2>/dev/null || true
+sleep 2
+
+if podman exec "$BOX" pgrep -x monado-service >/dev/null 2>&1; then
+    echo "Monado is up."
+else
+    echo "Monado may still be starting (or it failed) -- check the log below."
+fi
+echo "  log:   tail -f $LOGF"
+echo "  app:   run an OpenXR app inside the box ->  distrobox enter $BOX -- <app>"
+echo "  GUI:   distrobox enter $BOX -- envision      stop:  vr-stop"

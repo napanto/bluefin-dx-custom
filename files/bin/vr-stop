@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# vr-stop -- stop the Monado VR runtime (the Reverb G2 display powers back off).
+set -euo pipefail
+BOX=vr
+if ! podman container exists "$BOX" 2>/dev/null; then
+    echo "No '$BOX' distrobox."; exit 0
+fi
+if podman exec "$BOX" pgrep -x monado-service >/dev/null 2>&1; then
+    podman exec "$BOX" pkill -INT -x monado-service 2>/dev/null \
+        || podman exec "$BOX" pkill -x monado-service 2>/dev/null || true
+    echo "Monado stopped; the headset display powers off."
+else
+    echo "Monado was not running."
+fi

@@ -55,10 +55,13 @@ COPY files/udev/99-cie-acr122u.rules              /usr/lib/udev/rules.d/99-cie-a
 COPY files/udev/70-vr-reverb-g2.rules             /usr/lib/udev/rules.d/70-vr-reverb-g2.rules
 
 # VR (HP Reverb G2 / Monado): the `ujust vr-setup` recipe (60-custom.just is the
-# ublue-blessed auto-imported hook) and the `vr-run` launch wrapper. /usr/local is
-# a symlink to runtime-writable /var/usrlocal on bootc, so vr-run lands in /usr/bin.
+# ublue-blessed auto-imported hook) and the vr-run/vr-start/vr-stop helpers.
+# /usr/local is a symlink to runtime-writable /var/usrlocal on bootc, so these
+# land in /usr/bin. (The 70-vr-reverb-g2.rules udev access rule is COPY'd above.)
 COPY files/just/60-custom.just                    /usr/share/ublue-os/just/60-custom.just
 COPY --chmod=0755 files/bin/vr-run                /usr/bin/vr-run
+COPY --chmod=0755 files/bin/vr-start              /usr/bin/vr-start
+COPY --chmod=0755 files/bin/vr-stop               /usr/bin/vr-stop
 
 # ============================================================================
 # STEP 1: KERNEL -- set the FINAL kernel + matching -devel + aligned userspace.
