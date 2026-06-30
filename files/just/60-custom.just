@@ -31,9 +31,19 @@ vr-setup:
     getent group realtime >/dev/null || sudo groupadd -r realtime
     id -nG | grep -qw realtime || { sudo usermod -aG realtime "$USER"; \
         echo "!! Added $USER to 'realtime' -- LOG OUT and back in, then re-run 'ujust vr-setup'."; }
+    # Box base = Fedora (latest - 1). Its glibc MUST be <= the Flatpak runtime's
+    # glibc, so Monado's OpenXR lib (built in this box) loads inside Flatpak
+    # Steam's Proton sandbox when launching VR games. The freedesktop Flatpak
+    # runtime runs ~one Fedora release behind (runtime 25.08 = glibc 2.42 =
+    # Fedora 43), so latest-1 matches. Bump toward latest once the Flatpak
+    # runtime catches up (check: the box glibc must be <= `flatpak run
+    # --command=ldd com.valvesoftware.Steam --version`).
+    FED_LATEST=$(skopeo inspect docker://registry.fedoraproject.org/fedora:latest 2>/dev/null | jq -r .Labels.version | grep -oE '^[0-9]+')
+    FED_VER=$(( ${FED_LATEST:-44} - 1 ))
+    echo ":: Using Fedora ${FED_VER} for the box (latest-1, to match the Flatpak runtime glibc)"
     RT_FLAGS=""; [ "$(ulimit -Hr 2>/dev/null || echo 0)" -gt 0 ] && \
         RT_FLAGS="--cap-add SYS_NICE --ulimit rtprio=99 --ulimit memlock=-1"
-    distrobox create --name vr --image registry.fedoraproject.org/fedora:latest --yes \
+    distrobox create --name vr --image registry.fedoraproject.org/fedora:${FED_VER} --yes \
         ${RT_FLAGS:+--additional-flags "$RT_FLAGS"} || true
     distrobox enter vr -- true   # first-run init
 
