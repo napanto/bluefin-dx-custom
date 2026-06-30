@@ -65,16 +65,15 @@ dnf -y install --setopt=install_weak_deps=False \
 #   vulkan-validation-layers -- debug a misbehaving OpenXR/Vulkan render path.
 #   hwloc                    -- lstopo: read NUMA/PCIe topology to pin the
 #                               compositor (pairs with vr-run's numactl logic).
-#   openxr                   -- the host OpenXR *loader* (libopenxr_loader.so.1).
-#                               CRITICAL for Flatpak-Steam/Proton VR games whose
-#                               render process lives OUTSIDE the Monado distrobox:
-#                               pressure-vessel's graphics-provider imports the
-#                               host loader into the game container, so the
-#                               swapchain dmabuf modifier is negotiated through a
-#                               consistent stack. Without it the game (Flatpak
-#                               Mesa) and Monado (box Mesa) disagree on GPU image
-#                               tiling -> the headset shows big tiled blocks.
-#                               (Native in-box apps like hello_xr never hit this.)
+#   openxr                   -- the host OpenXR *loader* (libopenxr_loader.so.1),
+#                               so NATIVE OpenXR apps can run on the HOST (not just
+#                               inside the vr distrobox) and reach the box's Monado
+#                               via the registered active_runtime. NOTE: this does
+#                               NOT fix the Flatpak-Steam/Proton VR-game tiling --
+#                               that is a separate cross-Mesa dmabuf-modifier issue
+#                               (game's Flatpak Mesa 26.x vs box Mesa 25.3) still
+#                               unsolved; the host loader only helped host-side
+#                               hello_xr render correctly.
 #
 # Already provided by the base, so do NOT re-add: mesa-vulkan-drivers (RADV ICD),
 # numactl, pipewire-utils, pciutils, usbutils, mesa-dri-drivers, util-linux,
