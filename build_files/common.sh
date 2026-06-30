@@ -65,6 +65,16 @@ dnf -y install --setopt=install_weak_deps=False \
 #   vulkan-validation-layers -- debug a misbehaving OpenXR/Vulkan render path.
 #   hwloc                    -- lstopo: read NUMA/PCIe topology to pin the
 #                               compositor (pairs with vr-run's numactl logic).
+#   openxr                   -- the host OpenXR *loader* (libopenxr_loader.so.1).
+#                               CRITICAL for Flatpak-Steam/Proton VR games whose
+#                               render process lives OUTSIDE the Monado distrobox:
+#                               pressure-vessel's graphics-provider imports the
+#                               host loader into the game container, so the
+#                               swapchain dmabuf modifier is negotiated through a
+#                               consistent stack. Without it the game (Flatpak
+#                               Mesa) and Monado (box Mesa) disagree on GPU image
+#                               tiling -> the headset shows big tiled blocks.
+#                               (Native in-box apps like hello_xr never hit this.)
 #
 # Already provided by the base, so do NOT re-add: mesa-vulkan-drivers (RADV ICD),
 # numactl, pipewire-utils, pciutils, usbutils, mesa-dri-drivers, util-linux,
@@ -87,6 +97,7 @@ dnf -y install --setopt=install_weak_deps=False \
 #     (installed above), which OBSOLETES joystick < 1.2.16-1 and already ships
 #     jstest/jscal/evdev-joystick/fftest. Adding it would conflict for no gain.
 dnf -y install --setopt=install_weak_deps=False \
+    openxr \
     vulkan-tools \
     vulkan-validation-layers \
     hwloc
