@@ -80,8 +80,15 @@ vr-setup:
 
     # --- Let Flatpak Steam reach Monado's IPC socket + OpenXR/OpenVR ------
     echo ":: Wiring Flatpak Steam to the Monado runtime"
+    # xdg-data/envision:ro is the load-bearing one: when you run VR through
+    # Envision (Path C), active_runtime.json points at the Monado OpenXR .so
+    # under ~/.local/share/envision/prefixes/.../lib64/, so Flatpak Steam's
+    # Proton sandbox must be able to READ that dir or the game falls back to
+    # flat. The :ro openxr/openvr configs only carry the *pointer*; this carries
+    # the actual library it points to.
     flatpak override --user \
         --filesystem="xdg-run/monado_comp_ipc" \
+        --filesystem="xdg-data/envision:ro" \
         --filesystem="xdg-config/openxr:ro" \
         --filesystem="xdg-config/openvr:ro" \
         com.valvesoftware.Steam
