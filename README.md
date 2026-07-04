@@ -131,6 +131,20 @@ sudo bootc rollback                                                   # previous
   at the same NEVR, so userspace stays aligned. Because the COPR currently tracks
   mainline `7.1.x` (above stable OpenZFS's `7.0` ceiling), ZFS on these tags is
   built from OpenZFS `master` when possible.
+- **`:lts-vanilla` / `:lts-vanilla-rt` bake a `kernel.modprobe` karg.** The
+  vanilla COPR kernels are built for Fedora ≥ 42's merged-sbin layout
+  (`CONFIG_MODPROBE_PATH="/usr/bin/modprobe"`), but the el10 userspace ships
+  modprobe only at `/usr/sbin/modprobe` — so **kernel-initiated** module
+  autoload (filesystems on `mount`, netfilter, crypto, …) execs a nonexistent
+  path and silently fails, and the deployment can't even mount its XFS root
+  (dracut emergency shell, empty journal; udev-loaded modules like `nvme` are
+  unaffected because libkmod bypasses the usermode helper). `kernel.sh` detects
+  the mismatch from the installed kernel's own config and bakes
+  `/usr/lib/bootc/kargs.d/50-vanilla-modprobe-path.toml` with
+  `sysctl.kernel.modprobe=/usr/sbin/modprobe` (applied by the kernel *before*
+  the initramfs runs). Self-disabling: prints
+  `WORKAROUND-INACTIVE: vanilla-modprobe-path` once kernel config and
+  userspace agree.
 - **`:lts-rt` / `:lts-vanilla-rt` are realtime kernels.** RT trades throughput
   for determinism — they are for **low-latency** workloads (audio, control), not
   gaming, where the stock or HWE kernel will perform better.

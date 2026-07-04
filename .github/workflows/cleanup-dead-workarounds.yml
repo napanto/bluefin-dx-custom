@@ -3,7 +3,8 @@ name: Cleanup dead workarounds
 
 # PURPOSE
 #   The image build self-disables temporary workarounds once upstream fixes them.
-#   When a workaround's guard in build_files/common.sh goes dead it prints a marker
+#   When a workaround's guard in the build scripts (build_files/common.sh or
+#   build_files/kernel.sh) goes dead it prints a marker
 #   line:  "WORKAROUND-INACTIVE: <name> (...)".  This job watches the BUILD's own
 #   verdict (the single source of truth -- it never re-implements the predicate),
 #   and once a workaround has been inactive on the last two consecutive successful
@@ -98,12 +99,12 @@ jobs:
           NAMES: ${{ needs.detect.outputs.names }}
         run: |
           set -euo pipefail
-          f=build_files/common.sh
+          files="build_files/common.sh build_files/kernel.sh"
           skip=true
           IFS=',' read -ra arr <<< "${NAMES}"
           for name in "${arr[@]}"; do
             [ -n "${name}" ] || continue
-            if grep -qxF "# WORKAROUND-BEGIN: ${name}" "$f"; then
+            if grep -qxF "# WORKAROUND-BEGIN: ${name}" ${files}; then
               echo "fence present for '${name}'."
               skip=false
             else
@@ -118,11 +119,12 @@ jobs:
       # Deterministic, generic removal + commit. Each removable workaround is wrapped
       # in exact fence comment lines:
       #     # WORKAROUND-BEGIN: <name>   ...   # WORKAROUND-END: <name>
-      # For every name detection flagged, IF its BEGIN fence is present we cut the
-      # inclusive [BEGIN..END] range with awk (exact line matches); names whose fence
-      # is already gone are skipped (idempotent). After processing all names we gate
-      # the result (something changed, bash -n valid, ONLY common.sh changed) before
-      # committing as github-actions[bot] and pushing. A botched cut ABORTS instead of
+      # For every name detection flagged, we locate the ONE build file carrying its
+      # BEGIN fence and cut the inclusive [BEGIN..END] range with awk (exact line
+      # matches); names whose fence is already gone are skipped (idempotent). After
+      # processing all names we gate the result (something changed, bash -n valid,
+      # ONLY the fence-carrying build files changed) before committing as
+      # github-actions[bot] and pushing. A botched cut ABORTS instead of
       # landing a bad commit -- no human reviews this, so the gates do.
       - name: Remove the dead block(s) and commit
         if: steps.present.outputs.skip == 'false'
@@ -131,7 +133,7 @@ jobs:
           RUN_IDS: ${{ needs.detect.outputs.run_ids }}
         run: |
           set -euo pipefail
-          f=build_files/common.sh
+          files="build_files/common.sh build_files/kernel.sh"
 
           removed=""
           IFS=',' read -ra arr <<< "${NAMES}"
@@ -139,14 +141,22 @@ jobs:
             [ -n "${name}" ] || continue
             b="# WORKAROUND-BEGIN: ${name}"
             e="# WORKAROUND-END: ${name}"
-            # Skip names whose BEGIN fence isn't present (already removed / idempotent).
-            if ! grep -qxF "${b}" "$f"; then
+            # Locate the ONE file carrying this fence (skip if already removed;
+            # refuse to guess if it somehow appears in more than one file).
+            f=""
+            for cand in ${files}; do
+              if grep -qxF "${b}" "${cand}"; then
+                [ -z "$f" ] || { echo "FATAL: '${b}' present in both $f and ${cand}"; exit 1; }
+                f="${cand}"
+              fi
+            done
+            if [ -z "$f" ]; then
               echo "no fence for '${name}'; skipping."
               continue
             fi
             # The fences must be unique and ordered, or we refuse to cut blindly.
-            [ "$(grep -cxF "${b}" "$f")" = 1 ] || { echo "FATAL: '${b}' not found exactly once"; exit 1; }
-            [ "$(grep -cxF "${e}" "$f")" = 1 ] || { echo "FATAL: '${e}' not found exactly once"; exit 1; }
+            [ "$(grep -cxF "${b}" "$f")" = 1 ] || { echo "FATAL: '${b}' not found exactly once in $f"; exit 1; }
+            [ "$(grep -cxF "${e}" "$f")" = 1 ] || { echo "FATAL: '${e}' not found exactly once in $f"; exit 1; }
             sb="$(grep -nxF "${b}" "$f" | head -1 | cut -d: -f1)"
             se="$(grep -nxF "${e}" "$f" | head -1 | cut -d: -f1)"
             [ "$sb" -lt "$se" ] || { echo "FATAL: fence order wrong for '${name}' (begin=$sb end=$se)"; exit 1; }
@@ -158,26 +168,30 @@ jobs:
               echo "FATAL: fences for '${name}' still present after cut"; exit 1
             fi
             removed="${removed:+${removed}, }${name}"
-            echo "removed workaround block '${name}'."
+            echo "removed workaround block '${name}' from $f."
           done
 
           # If no fence was actually present (all skipped), there is nothing to commit.
-          if git diff --quiet -- "$f"; then
+          if git diff --quiet -- ${files}; then
             echo "No change produced; nothing to commit."
             exit 0
           fi
 
-          # Gates: still valid bash, and ONLY this file changed.
-          bash -n "$f"
+          # Gates: every changed file is a known fence file and still valid bash.
           changed="$(git diff --name-only)"
-          [ "$changed" = "$f" ] || { echo "FATAL: unexpected tracked files changed:"; printf '%s\n' "$changed"; exit 1; }
+          for c in ${changed}; do
+            case " ${files} " in
+              *" ${c} "*) bash -n "${c}" ;;
+              *) echo "FATAL: unexpected tracked file changed: ${c}"; exit 1 ;;
+            esac
+          done
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$f"
+          git add ${changed}
           git commit \
             -m "chore: remove dead workaround(s): ${removed} (upstream resolved)" \
-            -m "common.sh printed WORKAROUND-INACTIVE for [${removed}] on the last consecutive successful builds (runs ${RUN_IDS}); the fenced block(s) are now removed automatically."
+            -m "The build printed WORKAROUND-INACTIVE for [${removed}] on the last consecutive successful builds (runs ${RUN_IDS}); the fenced block(s) are now removed automatically."
           git push origin HEAD
 
       - name: Nothing to do
