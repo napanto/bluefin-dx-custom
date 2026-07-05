@@ -209,30 +209,47 @@ write_fedora_repo() {
 # and the fc<rel> release/updates repos only carry the GA + latest-update builds
 # (which can be a DIFFERENT line while the kernel is on another). Pinning to the
 # kernel's version line keeps headers consistent with the kernel instead of
-# jumping ahead. We pick the highest <majmin>.* kernel-headers fc<rel> build on Koji.
+# jumping ahead.
+#
+# Selection: walk the kernel-headers version dirs on Koji from highest to lowest,
+# SKIP any line NEWER than the kernel's (never jump ahead), and take the first one
+# that actually carries an fc<rel> build. The kernel's own <majmin>.* line wins
+# when it has an fc<rel> build; when it doesn't (a new kernel line regularly lands
+# on fc<rel> days before its kernel-headers build -- the top <majmin>.* dir then
+# holds only fc<rel+1>/rawhide builds), we fall back to the newest OLDER line with
+# an fc<rel> build, which is exactly what Fedora <rel> itself ships in that window.
 #
 # Args: <kernel-version e.g. 7.0.12> <fedora-release e.g. 44>
 #       -> echoes the downloaded filename.
 fetch_kernel_pinned_headers() {
-    local kver_v="$1" rel="$2" a majmin base vers bestv build f http
+    local kver_v="$1" rel="$2" a majmin base vers v vline bestv build f http
     printf '%s' "${rel}" | grep -qE '^[0-9]+$' \
         || { echo "FATAL: fetch_kernel_pinned_headers needs a numeric Fedora release (got '${rel}')" >&2; return 1; }
     a="$(arch)"
     majmin="$(printf '%s' "${kver_v}" | cut -d. -f1-2)"   # 7.0.12 -> 7.0
     base="https://kojipkgs.fedoraproject.org/packages/kernel-headers"
 
-    # Highest kernel-headers version dir matching <majmin>.*
+    # All kernel-headers version dirs on Koji, highest first.
     vers="$(curl -fsSL --retry 3 "${base}/" 2>/dev/null \
-            | grep -oiE 'href="'"${majmin}"'\.[0-9][^"]*/"' \
-            | sed 's/href="//; s|/"||' | sort -V)"
-    bestv="$(printf '%s\n' "${vers}" | tail -1)"
-    [ -n "${bestv}" ] || { echo "FATAL: no kernel-headers build matching ${majmin}.* on Koji" >&2; return 1; }
+            | grep -oE 'href="[0-9][^"]*/"' \
+            | sed 's/href="//; s|/"||' | sort -rV)"
+    [ -n "${vers}" ] || { echo "FATAL: cannot list kernel-headers versions on Koji" >&2; return 1; }
 
-    # Highest fc<rel> release under that version.
-    build="$(curl -fsSL --retry 3 "${base}/${bestv}/" 2>/dev/null \
-           | grep -oiE 'href="[0-9][^"]*\.fc'"${rel}"'/"' \
-           | sed 's/href="//; s|/"||' | sort -V | tail -1)"
-    [ -n "${build}" ] || { echo "FATAL: no fc${rel} kernel-headers build under ${bestv} on Koji" >&2; return 1; }
+    # First version at or below the kernel's line with an fc<rel> build (highest
+    # fc<rel> release under it).
+    bestv=""; build=""
+    for v in ${vers}; do
+        vline="$(printf '%s' "${v}" | cut -d. -f1-2)"
+        [ "$(ver_cmp "${vline}" "${majmin}")" = "1" ] && continue   # newer line: skip
+        build="$(curl -fsSL --retry 3 "${base}/${v}/" 2>/dev/null \
+               | grep -oiE 'href="[0-9][^"]*\.fc'"${rel}"'/"' \
+               | sed 's/href="//; s|/"||' | sort -V | tail -1)"
+        if [ -n "${build}" ]; then bestv="${v}"; break; fi
+        echo "WARN: no fc${rel} kernel-headers build under ${v} on Koji; trying an older version" >&2
+    done
+    [ -n "${bestv}" ] || { echo "FATAL: no fc${rel} kernel-headers build at/below the ${majmin} line on Koji" >&2; return 1; }
+    [ "$(printf '%s' "${bestv}" | cut -d. -f1-2)" = "${majmin}" ] \
+        || echo "WARN: kernel line ${majmin} has no fc${rel} kernel-headers yet; falling back to ${bestv} (what Fedora ${rel} currently ships)" >&2
 
     f="kernel-headers-${bestv}-${build}.${a}.rpm"
     http="$(curl -fsSL --retry 3 -o "${f}" -w '%{http_code}' "${base}/${bestv}/${build}/${a}/${f}" 2>/dev/null || true)"

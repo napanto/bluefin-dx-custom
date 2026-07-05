@@ -232,10 +232,13 @@ flavor_hwe() {
         test "${v}" = "${NEW_KVER}" \
             || { echo "FATAL: ${p} is ${v}, expected ${NEW_KVER} after swap"; exit 1; }
     done
-    # kernel-headers must be on the kernel's version line (e.g. 7.0.x), NOT ahead.
+    # kernel-headers must NOT be ahead of the kernel's version line. Same line is
+    # ideal; an OLDER line is acceptable (a new kernel line lands on fc<rel> days
+    # before its kernel-headers build -- fetch_kernel_pinned_headers then falls
+    # back to the newest older fc<rel> line, matching what Fedora itself ships).
     KH_V="$(rpm -q --qf '%{VERSION}' kernel-headers)"
-    test "$(printf '%s' "${KH_V}" | cut -d. -f1-2)" = "$(printf '%s' "${NEW_V}" | cut -d. -f1-2)" \
-        || { echo "FATAL: kernel-headers ${KH_V} not on kernel line ${NEW_V}"; exit 1; }
+    test "$(ver_cmp "$(printf '%s' "${KH_V}" | cut -d. -f1-2)" "$(printf '%s' "${NEW_V}" | cut -d. -f1-2)")" != "1" \
+        || { echo "FATAL: kernel-headers ${KH_V} is AHEAD of kernel line ${NEW_V}"; exit 1; }
     echo "hwe swap OK: kernel ${NEW_KVER}, perf/kernel-tools=${NEW_KVER}, kernel-headers=${KH_V} (llvm swap deferred to kernel_post)"
 
     cd /; rm -rf "${WORK}"
