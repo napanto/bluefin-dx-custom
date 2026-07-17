@@ -51,12 +51,19 @@ jobs:
           # base tag is resolved at build time by the "Resolve base" step below.
           #
           # zfs_require=1 makes a failed ZFS build a hard error for variants we
-          # EXPECT to have ZFS (stock keeps the base kernel, so the base kmod or
-          # a matching rebuild must exist; hwe is latest-Fedora which stable
-          # OpenZFS supports). For the rt / vanilla-mainline kernels ZFS is
-          # feasibility-gated (PREEMPT_RT GPL-symbol risk; mainline may exceed
-          # even OpenZFS master's Linux-Maximum) -> zfs_require=0, so the build
-          # stays green and zfs.sh reports honestly whether it built.
+          # EXPECT to have ZFS (stock keeps the base kernel, whose base kmod-zfs
+          # -- or a matching rebuild -- must exist). For the rt / hwe /
+          # vanilla-mainline kernels ZFS is feasibility-gated (PREEMPT_RT
+          # GPL-symbol risk; latest-Fedora/mainline may exceed what OpenZFS
+          # actually compiles against) -> zfs_require=0, so the build stays
+          # green and zfs.sh reports honestly whether it built.
+          #
+          # hwe moved 1 -> 0 on 2026-07-18: Fedora's latest kernel hit 7.1.x,
+          # which no OpenZFS (stable max 7.0; master claims 7.1 but configure
+          # fails on the 7.1.x block API, same as the vanilla gate) can build
+          # against. hwe ships without ZFS until OpenZFS catches up (the gate
+          # auto-recovers); :lts (base Fedora 7.0.x kernel + base kmod-zfs)
+          # covers the ZFS-on-a-Fedora-kernel case meanwhile.
           - tag: lts
             flavor: stock
             zfs_require: "1"
@@ -65,7 +72,7 @@ jobs:
             zfs_require: "0"
           - tag: lts-hwe
             flavor: hwe
-            zfs_require: "1"
+            zfs_require: "0"
           - tag: lts-vanilla
             flavor: vanilla
             zfs_require: "0"

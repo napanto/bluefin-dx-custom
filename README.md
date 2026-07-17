@@ -28,7 +28,7 @@ falling back to `lts` → `10` if `stable` doesn't currently provide amd64).
 | --- | --- | --- | --- |
 | **`:lts`** | the base's **Fedora coreos-stable** kernel (unchanged; fc44 `7.0.x` as of writing) | aligned to the **base kernel's** fc NEVRA from Koji | **kept** (base `kmod-zfs`, matches the untouched kernel) |
 | **`:lts-rt`** | CentOS Stream 10 **`kernel-rt`** (el10) | el10 — matches, **no swap** | **rebuilt** from source |
-| **`:lts-hwe`** | **latest stable Fedora** kernel (detected dynamically) | swapped to the same **`fc<latest>`** NEVRA | **rebuilt** from source |
+| **`:lts-hwe`** | **latest stable Fedora** kernel (detected dynamically) | swapped to the same **`fc<latest>`** NEVRA | **gated** — rebuilt when OpenZFS supports the kernel (7.1.x currently doesn't build) |
 | **`:lts-vanilla`** | latest **vanilla** COPR `kernel` (`*.vanilla.fc<latest>`) | realigned to the **vanilla** NEVRA | **gated** — no OpenZFS supports `7.1.x` yet |
 | **`:lts-vanilla-rt`** | latest **vanilla** COPR `kernel-rt` | realigned to the **vanilla** NEVRA | **gated** — same `7.1.x` gap |
 
@@ -122,8 +122,10 @@ sudo bootc rollback                                                   # previous
   dynamically** per kernel: the latest **stable** OpenZFS if its `META`
   `Linux-Maximum` covers the kernel, otherwise OpenZFS **`master`**.
   - `:lts` keeps the base `kmod-zfs` `2.3.7` (its kernel is untouched).
-  - `:lts-hwe` (latest-Fedora `7.0.x`) gets a source-built **OpenZFS 2.4.3** —
-    stable OpenZFS supports `7.0`.
+  - `:lts-hwe` gets a source-built OpenZFS **when one supports its kernel** —
+    as of 2026-07-18 the latest Fedora kernel is `7.1.x`, above what any
+    OpenZFS compiles against, so hwe is **gated / ZFS-absent** like the vanilla
+    tags (`zfs_require=0`) and auto-recovers when OpenZFS catches up.
   - `:lts-rt` (el10-rt `6.12`+rt) **also** gets a source-built **OpenZFS 2.4.3** —
     PREEMPT_RT does *not* trip the GPL-only-symbol wall for this kernel (verified:
     `modpost` succeeds, `modprobe zfs` resolves).
@@ -287,8 +289,8 @@ step — use `:lts` / `:10` or an explicit amd64 digest.)
 
 `BASE_IMAGE` / `KERNEL_FLAVOR` / `ZFS_REQUIRE` triples per tag are in the table at
 the top of the `Containerfile` (and the workflow matrix). `ZFS_REQUIRE=1` makes a
-missing ZFS a hard failure (`:lts`, `:lts-hwe`); `0` feasibility-gates it
-(`:lts-rt`, `:lts-vanilla`, `:lts-vanilla-rt`).
+missing ZFS a hard failure (`:lts`); `0` feasibility-gates it
+(`:lts-rt`, `:lts-hwe`, `:lts-vanilla`, `:lts-vanilla-rt`).
 
 ---
 
@@ -365,7 +367,7 @@ build):
 | Tag | Kernel | ZFS |
 | --- | --- | --- |
 | `:lts` | base Fedora coreos-stable (fc44 `7.0.x`) | **kept** — base `kmod-zfs` (kernel untouched; source-rebuild fallback if a future base ships none) |
-| `:lts-hwe` | fc44 `7.0.12` | **built** — OpenZFS `zfs-2.4.3` (stable, max `7.0`) |
+| `:lts-hwe` | latest Fedora (`7.1.x` as of 2026-07-18) | **skipped (gated)** — `7.1.x` is above what any OpenZFS compiles against (same gap as the vanilla tags); auto-recovers |
 | `:lts-rt` | el10-rt `6.12.x`+rt | **built** — OpenZFS `zfs-2.4.3`; PREEMPT_RT does **not** trip the GPL-symbol wall for this kernel |
 | `:lts-vanilla` | mainline `7.1.1` | **skipped (gated)** — even OpenZFS `master` fails `configure` on the `7.1.1` block-device API (`bops->check_events()`); auto-recovers when OpenZFS catches up |
 | `:lts-vanilla-rt` | mainline-rt `7.1.1` | **skipped (gated)** — same `7.1.1` API gap as `:lts-vanilla` |
@@ -375,12 +377,13 @@ build):
 > variant ships green without ZFS and will pick it up automatically once OpenZFS
 > adds `7.1` support or the COPR's kernel lands on a supported line.
 
-**Feasibility gate.** For the variants where ZFS is not guaranteed (`rt`,
+**Feasibility gate.** For the variants where ZFS is not guaranteed (`rt`, `hwe`,
 `vanilla*`), the workflow sets `ZFS_REQUIRE=0`, so if the build genuinely can't
 produce a loadable `zfs.ko` (kernel above even `master`'s ceiling, or a PREEMPT_RT
 GPL-only-symbol `modpost` failure) the variant ships **without** ZFS and the build
-**stays green** — it is never faked. For `:lts` and `:lts-hwe` the workflow sets
-`ZFS_REQUIRE=1`, so a missing ZFS there is a **hard build failure**.
+**stays green** — it is never faked. For `:lts` (base kernel + base `kmod-zfs`)
+the workflow sets `ZFS_REQUIRE=1`, so a missing ZFS there is a **hard build
+failure**.
 
 ---
 

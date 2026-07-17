@@ -26,7 +26,7 @@
 #   -------------------|--------------------------------------------|---------------|------------
 #   :lts               | stable (-> lts -> 10 fallback)             | stock         | 1
 #   :lts-rt            | stable (-> lts -> 10 fallback)             | rt-el10       | 0
-#   :lts-hwe           | stable (-> lts -> 10 fallback)             | hwe           | 1
+#   :lts-hwe           | stable (-> lts -> 10 fallback)             | hwe           | 0
 #   :lts-vanilla       | stable (-> lts -> 10 fallback)             | vanilla       | 0
 #   :lts-vanilla-rt    | stable (-> lts -> 10 fallback)             | vanilla-rt    | 0
 #
