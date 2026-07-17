@@ -139,7 +139,14 @@ cd zfs
 # matches ${KVER}, and install userspace under /usr (sbindir=/usr/sbin etc.) so
 # the zfs/zpool CLIs land on PATH. Passing --with-linux makes configure build
 # BOTH the userspace and the kernel module (config=all, the default here).
-./autogen.sh
+# AUTOPOINT=true: on the projectbluefin base, autoreconf sees OpenZFS's bundled
+# config/gettext.m4 stub (AM_GNU_GETTEXT) and runs autopoint, which FATALs on
+# the missing AM_GNU_GETTEXT_VERSION ("Missing version" -- first hit 2026-07-17
+# on :lts-rt after the base migration; the old ublue-os dx base didn't trigger
+# it). ZFS has no translations, so neutralize autopoint instead of feeding it
+# gettext metadata. Feasibility-gated like configure below.
+AUTOPOINT=true ./autogen.sh \
+    || { echo "autogen failed (autotools env changed?)"; zfs_giveup "openzfs_autogen_failed"; }
 ./configure \
     --prefix=/usr --sbindir=/usr/sbin --libdir=/usr/lib64 \
     --with-mounthelperdir=/usr/sbin --with-udevdir=/usr/lib/udev \
