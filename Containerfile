@@ -3,22 +3,32 @@
 # Custom Bluefin DX bootc image for napanto -- ONE Containerfile, FIVE variants.
 #
 # A single, centralized set of "additions" (packages + observability tools +
-# ntsync autoload + CIE/Thrustmaster udev rules + a rebuilt OpenZFS + the
-# hid-tmff2 FFB kmod) is applied to every variant via build_files/. The ONLY
-# thing that differs per variant is the base image and the kernel handling, both
+# ntsync autoload + CIE/Thrustmaster udev rules + the dx developer overlay + a
+# rebuilt OpenZFS + the hid-tmff2 FFB kmod) is applied to every variant via
+# build_files/. The ONLY thing that differs per variant is the kernel handling,
 # passed in as build args:
 #
-#   BASE_IMAGE      the ublue bluefin-dx base to build on.
+#   BASE_IMAGE      the projectbluefin bluefin-lts base to build on. Since the
+#                   ublue-os -> projectbluefin org migration (2026-07) every
+#                   variant builds on ghcr.io/projectbluefin/bluefin-lts; the
+#                   old ghcr.io/ublue-os/bluefin-dx:lts* bases are legacy. The
+#                   -dx images are GONE upstream (build_files/dx.sh replicates
+#                   that overlay), and the new base ships a FEDORA
+#                   ("coreos-stable") kernel, not el10 -- see kernel.sh.
+#                   NOTE: the workflow resolves the tag at build time (the
+#                   upstream floating tags are single-arch and occasionally
+#                   point at the wrong arch; see build.yml "Resolve base").
 #   KERNEL_FLAVOR   how build_files/kernel.sh treats the kernel + the
 #                   kernel-coupled userspace (perf/kernel-tools/...).
 #
-#   Tag                | BASE_IMAGE                                | KERNEL_FLAVOR | ZFS_REQUIRE
-#   -------------------|-------------------------------------------|---------------|------------
-#   :lts               | ghcr.io/ublue-os/bluefin-dx:lts           | stock         | 1
-#   :lts-rt            | ghcr.io/ublue-os/bluefin-dx:lts           | rt-el10       | 0
-#   :lts-hwe           | ghcr.io/ublue-os/bluefin-dx:lts-hwe       | hwe           | 1
-#   :lts-vanilla       | ghcr.io/ublue-os/bluefin-dx:lts           | vanilla       | 0
-#   :lts-vanilla-rt    | ghcr.io/ublue-os/bluefin-dx:lts           | vanilla-rt    | 0
+#   Tag                | BASE_IMAGE (resolved tag of                | KERNEL_FLAVOR | ZFS_REQUIRE
+#                      | ghcr.io/projectbluefin/bluefin-lts)        |               |
+#   -------------------|--------------------------------------------|---------------|------------
+#   :lts               | stable (-> lts -> 10 fallback)             | stock         | 1
+#   :lts-rt            | stable (-> lts -> 10 fallback)             | rt-el10       | 0
+#   :lts-hwe           | stable (-> lts -> 10 fallback)             | hwe           | 1
+#   :lts-vanilla       | stable (-> lts -> 10 fallback)             | vanilla       | 0
+#   :lts-vanilla-rt    | stable (-> lts -> 10 fallback)             | vanilla-rt    | 0
 #
 # ZFS_REQUIRE=1 turns a failed ZFS (re)build into a hard FATAL (variants we expect
 # ZFS on); 0 feasibility-gates it (rt / vanilla-mainline kernels may legitimately
@@ -26,16 +36,16 @@
 #
 # Build, e.g.:
 #   podman build \
-#     --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts-hwe \
-#     --build-arg KERNEL_FLAVOR=hwe \
+#     --build-arg BASE_IMAGE=ghcr.io/projectbluefin/bluefin-lts:stable \
+#     --build-arg KERNEL_FLAVOR=stock \
 #     --build-arg ZFS_REQUIRE=1 \
-#     -t ghcr.io/napanto/bluefin-dx-custom:lts-hwe .
+#     -t ghcr.io/napanto/bluefin-dx-custom:lts .
 
-ARG BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts-hwe
+ARG BASE_IMAGE=ghcr.io/projectbluefin/bluefin-lts:stable
 FROM ${BASE_IMAGE}
 
 # KERNEL_FLAVOR: stock | hwe | rt-el10 | vanilla | vanilla-rt
-ARG KERNEL_FLAVOR=hwe
+ARG KERNEL_FLAVOR=stock
 ENV KERNEL_FLAVOR=${KERNEL_FLAVOR}
 
 # ============================================================================
@@ -76,6 +86,19 @@ RUN --mount=type=cache,target=/var/cache/dnf \
 # ============================================================================
 RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/common.sh
+
+# ============================================================================
+# STEP 2a: DX OVERLAY -- replicate the discontinued upstream -dx layer (VS Code,
+# docker-ce, libvirt/KVM + ublue workarounds, cockpit, podman/docker sockets).
+# The projectbluefin bases are all ENABLE_DX=0; upstream's `ujust devmode` is
+# runtime-only (groups/brew/Lima) and does NOT bake these packages in. The two
+# dx system files (VS Code skel settings + the docker-group privileged-setup
+# hook) are COPY'd here, verbatim from upstream's dx overrides.
+# ============================================================================
+COPY files/dx/Code-User-settings.json /etc/skel/.config/Code/User/settings.json
+COPY --chmod=0755 files/dx/20-dx.sh   /usr/share/ublue-os/privileged-setup.hooks.d/20-dx.sh
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/dx.sh
 
 # ============================================================================
 # STEP 2b: SCHEDTOOLD -- build the kernel-independent userspace schedtoold daemon

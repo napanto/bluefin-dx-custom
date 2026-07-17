@@ -204,10 +204,11 @@ cd /; rm -rf "${EXTRA_WORK}"
 # We pull it from the same DISABLED Fedora repo pattern as the extra tools.
 #
 # CAVEAT (documented): the ntsync KERNEL DRIVER was mainlined in Linux 6.14. So:
-#   * inert on el<N> 6.12.x kernels (stock :lts, rt :lts-rt) -- they lack
-#     CONFIG_NTSYNC (verified absent, not backported), so the module won't exist
-#     and /dev/ntsync won't appear. The package installs fine but does nothing.
-#   * functional on :lts-hwe (now latest-Fedora 7.0.x, CONFIG_NTSYNC=m),
+#   * inert on the el<N> 6.12.x RT kernel (:lts-rt) -- it lacks CONFIG_NTSYNC
+#     (verified absent, not backported), so the module won't exist and
+#     /dev/ntsync won't appear. The package installs fine but does nothing.
+#   * functional on :lts (the base's Fedora coreos-stable kernel since the
+#     projectbluefin migration), :lts-hwe (latest-Fedora, CONFIG_NTSYNC=m),
 #     :lts-vanilla and :lts-vanilla-rt (mainline >= 6.14).
 # We install it EVERYWHERE so every variant is ready the moment its kernel
 # supports ntsync; it is harmless where inert.
@@ -289,6 +290,33 @@ else
     rm -f /etc/profile.d/ublue-motd.sh
 fi
 # WORKAROUND-END: motd-fix
+
+# WORKAROUND-BEGIN: strip-lts-migration-units
+# ===========================================================================
+# ### STRIP the upstream auto-migration units (ublue-os -> projectbluefin)
+# ===========================================================================
+# Upstream ships bluefin-lts-migration.{service,timer} (+ /usr/bin/
+# bluefin-lts-migration) in the LEGACY ghcr.io/ublue-os weekly builds to
+# auto-`bootc switch` machines to ghcr.io/projectbluefin/bluefin-lts:stable.
+# The script fails closed on our ghcr.io/napanto/* refs (it only migrates
+# ghcr.io/ublue-os/* deployments), so it could never hijack this image's
+# deployments -- but it WOULD retry+log a failure every day. Our bases are now
+# projectbluefin (which shouldn't carry the units at all), so this is a
+# defensive no-op that keeps the image clean if any base ever ships them.
+# REMOVAL TRIGGER: delete once upstream drops the migration units everywhere
+# (they are transition-period tooling; this block then logs "not present").
+if ls /usr/lib/systemd/system/bluefin-lts-migration.* >/dev/null 2>&1 \
+   || [ -e /usr/bin/bluefin-lts-migration ]; then
+    echo "--- stripping upstream bluefin-lts-migration units (not applicable to this image) ---"
+    systemctl disable bluefin-lts-migration.timer bluefin-lts-migration.service 2>/dev/null || true
+    rm -f /usr/lib/systemd/system/bluefin-lts-migration.service \
+          /usr/lib/systemd/system/bluefin-lts-migration.timer \
+          /usr/lib/systemd/system/*/bluefin-lts-migration.* \
+          /usr/bin/bluefin-lts-migration
+else
+    echo "WORKAROUND-INACTIVE: strip-lts-migration-units (no migration units in base)"
+fi
+# WORKAROUND-END: strip-lts-migration-units
 
 dnf clean all
 echo "=== common.sh done ==="

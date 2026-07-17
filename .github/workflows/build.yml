@@ -45,36 +45,72 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # ALL variants build on ghcr.io/projectbluefin/bluefin-lts since the
+          # ublue-os -> projectbluefin org migration (2026-07): the -dx images
+          # were discontinued (build_files/dx.sh replicates the overlay) and the
+          # base tag is resolved at build time by the "Resolve base" step below.
+          #
           # zfs_require=1 makes a failed ZFS build a hard error for variants we
-          # EXPECT to have ZFS (stock keeps the base kmod; hwe is latest-Fedora
-          # 7.0.x which stable OpenZFS supports). For the rt / vanilla-mainline
-          # kernels ZFS is feasibility-gated (PREEMPT_RT GPL-symbol risk; mainline
-          # may exceed even OpenZFS master's Linux-Maximum) -> zfs_require=0, so
-          # the build stays green and zfs.sh reports honestly whether it built.
+          # EXPECT to have ZFS (stock keeps the base kernel, so the base kmod or
+          # a matching rebuild must exist; hwe is latest-Fedora which stable
+          # OpenZFS supports). For the rt / vanilla-mainline kernels ZFS is
+          # feasibility-gated (PREEMPT_RT GPL-symbol risk; mainline may exceed
+          # even OpenZFS master's Linux-Maximum) -> zfs_require=0, so the build
+          # stays green and zfs.sh reports honestly whether it built.
           - tag: lts
-            base: ghcr.io/ublue-os/bluefin-dx:lts
             flavor: stock
             zfs_require: "1"
           - tag: lts-rt
-            base: ghcr.io/ublue-os/bluefin-dx:lts
             flavor: rt-el10
             zfs_require: "0"
           - tag: lts-hwe
-            base: ghcr.io/ublue-os/bluefin-dx:lts-hwe
             flavor: hwe
             zfs_require: "1"
           - tag: lts-vanilla
-            base: ghcr.io/ublue-os/bluefin-dx:lts
             flavor: vanilla
             zfs_require: "0"
           - tag: lts-vanilla-rt
-            base: ghcr.io/ublue-os/bluefin-dx:lts
             flavor: vanilla-rt
             zfs_require: "0"
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # The upstream floating tags (stable/lts/10) are SINGLE-ARCH manifests and
+      # have been observed pointing at the wrong arch (:stable was arm64-only on
+      # 2026-07-17 while :lts/:10 were amd64). Resolve, at build time, the first
+      # candidate tag that actually provides amd64, and pin its DIGEST so the
+      # tag can't flip between resolve and build.
+      - name: Resolve base image (amd64)
+        id: base
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/projectbluefin/bluefin-lts"
+          for tag in stable lts 10; do
+            ref="${repo}:${tag}"
+            raw="$(skopeo inspect --raw "docker://${ref}" 2>/dev/null)" || { echo "cannot inspect ${ref}; trying next"; continue; }
+            if jq -e '.manifests' <<<"${raw}" >/dev/null 2>&1; then
+              digest="$(jq -r '[.manifests[] | select(.platform.architecture=="amd64")][0].digest // empty' <<<"${raw}")"
+              if [ -n "${digest}" ]; then
+                echo "base=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+                echo "Resolved base: ${ref} (multi-arch) -> ${digest}"
+                exit 0
+              fi
+              echo "Tag ${tag} is a manifest list without amd64 -- trying next"
+            else
+              arch="$(skopeo inspect --config "docker://${ref}" | jq -r '.architecture')"
+              if [ "${arch}" = "amd64" ]; then
+                digest="$(skopeo inspect "docker://${ref}" | jq -r '.Digest')"
+                echo "base=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+                echo "Resolved base: ${ref} (single-arch amd64) -> ${digest}"
+                exit 0
+              fi
+              echo "Tag ${tag} is single-arch ${arch}, not amd64 -- trying next"
+            fi
+          done
+          echo "FATAL: no amd64 bluefin-lts base among tags: stable lts 10"
+          exit 1
 
       # Free up disk on the runner -- bootc base images are large.
       - name: Maximize build space
@@ -95,7 +131,7 @@ jobs:
           DATE_TAG="${{ matrix.tag }}.$(date +%Y%m%d)"
           podman build \
             --pull=always \
-            --build-arg BASE_IMAGE="${{ matrix.base }}" \
+            --build-arg BASE_IMAGE="${{ steps.base.outputs.base }}" \
             --build-arg KERNEL_FLAVOR="${{ matrix.flavor }}" \
             --build-arg ZFS_REQUIRE="${{ matrix.zfs_require }}" \
             -t "${IMAGE_NAME}:${{ matrix.tag }}" \
@@ -104,10 +140,11 @@ jobs:
           echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
 
       # Sanity-check the freshly built image. perf must run and -- for the
-      # variants whose userspace tracks the kernel (hwe + vanilla*) -- the
-      # perf/kernel-tools NEVRA must equal the kernel. For stock/rt-el10 the
-      # el10 userspace matches the el10 kernel major, so we only require that
-      # perf runs and the hid-tmff2 module's vermagic matches the kernel.
+      # variants whose userspace tracks the kernel (stock + hwe + vanilla*;
+      # stock joined when the projectbluefin base moved to a Fedora kernel) --
+      # the perf/kernel-tools NEVRA must equal the kernel. For rt-el10 the
+      # el10 userspace matches the el10 RT kernel major, so we only require
+      # that perf runs and the hid-tmff2 module's vermagic matches the kernel.
       - name: Verify image
         run: |
           set -euxo pipefail
@@ -138,8 +175,11 @@ jobs:
             vm=$(modinfo -F vermagic "$mod" | awk "{print \$1}")
             [ "$vm" = "$KVER" ] || { echo "vermagic $vm != kernel $KVER"; exit 1; }
             # For kernel-tracking flavors, perf NEVRA must equal the kernel.
+            # stock joined this list with the projectbluefin migration: the new
+            # base ships a Fedora (coreos-stable) kernel and kernel.sh aligns
+            # the userspace to its exact NEVRA.
             case "$FLAVOR" in
-              hwe|vanilla|vanilla-rt)
+              stock|hwe|vanilla|vanilla-rt)
                 for p in perf python3-perf kernel-tools kernel-tools-libs libperf; do
                   v=$(rpm -q --qf "%{VERSION}-%{RELEASE}" "$p")
                   [ "$v" = "$KVR" ] || { echo "MISMATCH: $p=$v kernel=$KVR"; exit 1; }
@@ -158,13 +198,24 @@ jobs:
                      99-thrustmaster-wheel-perms.rules 99-thrustmaster-uaccess.rules; do
               [ -f "/usr/lib/udev/rules.d/$r" ] || { echo "MISSING udev rule $r"; exit 1; }
             done
+            # dx overlay must be present in EVERY tag (the projectbluefin bases
+            # dropped the -dx images; build_files/dx.sh replicates the layer).
+            rpm -q code docker-ce libvirt-daemon-kvm cockpit-bridge ublue-os-libvirt-workarounds >/dev/null \
+              || { echo "MISSING dx overlay packages"; exit 1; }
+            [ -L /etc/systemd/system/sockets.target.wants/docker.socket ] \
+              || { echo "docker.socket not enabled"; exit 1; }
+            # The legacy ublue-os->projectbluefin auto-migration units must NOT
+            # be in the final image (common.sh strips them defensively).
+            if ls /usr/lib/systemd/system/bluefin-lts-migration.* >/dev/null 2>&1; then
+              echo "bluefin-lts-migration units present in final image"; exit 1
+            fi
             # realtime-setup + tuna + tuned-profiles-realtime must be in ALL tags.
             rpm -q realtime-setup tuned-profiles-realtime >/dev/null \
               || { echo "MISSING realtime-setup/tuned-profiles-realtime"; exit 1; }
             command -v tuna >/dev/null || { echo "MISSING tuna"; exit 1; }
 
             # ntsync autoload drop-in must be present in EVERY tag (inert on
-            # kernels < 6.14, i.e. the el<N> 6.12 stock/rt kernels).
+            # kernels < 6.14, i.e. the el<N> 6.12 rt kernel).
             [ -f /usr/lib/modules-load.d/ntsync.conf ] \
               || { echo "MISSING ntsync.conf"; exit 1; }
             grep -qx ntsync /usr/lib/modules-load.d/ntsync.conf \

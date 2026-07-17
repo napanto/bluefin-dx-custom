@@ -1,28 +1,39 @@
 # bluefin-dx-custom
 
 Personal [bootc](https://bootc-dev.github.io/bootc/) images built on top of
-[Universal Blue **Bluefin DX**](https://github.com/ublue-os/bluefin). **One**
+[**Bluefin LTS**](https://github.com/projectbluefin/bluefin-lts). **One**
 Containerfile builds **five** variants from a single, centralized set of
-"additions" — the only thing that differs per variant is the base image and how
-the kernel (and the kernel-coupled userspace: `perf`, `kernel-tools`, …) is
-handled.
+"additions" — the only thing that differs per variant is how the kernel (and
+the kernel-coupled userspace: `perf`, `kernel-tools`, …) is handled.
+
+> **projectbluefin migration (2026-07).** Upstream moved from the `ublue-os`
+> GitHub org to `projectbluefin` with a new deploy pipeline. The old
+> `ghcr.io/ublue-os/bluefin-dx:lts*` bases are legacy, the **`-dx` images were
+> discontinued** (upstream's replacement, `ujust devmode`, is runtime-only —
+> groups/brew/Lima — and does *not* bake docker/VS Code/libvirt into the
+> image), and the new `ghcr.io/projectbluefin/bluefin-lts` base ships a
+> **Fedora ("coreos-stable") kernel** on the el10 userspace instead of the el10
+> kernel. This repo therefore (a) builds every variant on the projectbluefin
+> base (tag resolved at build time — see the workflow's *Resolve base* step:
+> the upstream floating tags are single-arch and have pointed at the wrong
+> arch), (b) replicates the dx overlay itself (`build_files/dx.sh`), and (c)
+> treats `stock` as "keep the base's Fedora kernel, align userspace to it".
 
 ## The five variants
 
-| Tag | Base | Kernel | Kernel-coupled userspace | ZFS |
-| --- | --- | --- | --- | --- |
-| **`:lts`** | `ublue-os/bluefin-dx:lts` | stock **el10** kernel (unchanged) | el10 — already matches, **no swap** | **kept** (base `kmod-zfs` 2.3.7) |
-| **`:lts-rt`** | `ublue-os/bluefin-dx:lts` | CentOS Stream 10 **`kernel-rt`** (el10) | el10 — still matches, **no swap** | **rebuilt** from source (OpenZFS 2.4.3) |
-| **`:lts-hwe`** | `ublue-os/bluefin-dx:lts-hwe` | **latest stable Fedora** kernel (currently **fc44 / 7.0.x**) | swapped to the same **`fc<latest>`** NEVRA | **rebuilt** from source (OpenZFS 2.4.3) |
-| **`:lts-vanilla`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel` (`*.vanilla.fc<latest>`) | realigned to the **vanilla** NEVRA | **gated** — no OpenZFS supports `7.1.1` yet |
-| **`:lts-vanilla-rt`** | `ublue-os/bluefin-dx:lts` | latest **vanilla** COPR `kernel-rt` | realigned to the **vanilla** NEVRA | **gated** — same `7.1.1` gap |
+All variants build on `ghcr.io/projectbluefin/bluefin-lts` (tag `stable`,
+falling back to `lts` → `10` if `stable` doesn't currently provide amd64).
+
+| Tag | Kernel | Kernel-coupled userspace | ZFS |
+| --- | --- | --- | --- |
+| **`:lts`** | the base's **Fedora coreos-stable** kernel (unchanged; fc44 `7.0.x` as of writing) | aligned to the **base kernel's** fc NEVRA from Koji | **kept** (base `kmod-zfs`, matches the untouched kernel) |
+| **`:lts-rt`** | CentOS Stream 10 **`kernel-rt`** (el10) | el10 — matches, **no swap** | **rebuilt** from source |
+| **`:lts-hwe`** | **latest stable Fedora** kernel (detected dynamically) | swapped to the same **`fc<latest>`** NEVRA | **rebuilt** from source |
+| **`:lts-vanilla`** | latest **vanilla** COPR `kernel` (`*.vanilla.fc<latest>`) | realigned to the **vanilla** NEVRA | **gated** — no OpenZFS supports `7.1.x` yet |
+| **`:lts-vanilla-rt`** | latest **vanilla** COPR `kernel-rt` | realigned to the **vanilla** NEVRA | **gated** — same `7.1.x` gap |
 
 All five share the **same additions** (see *What every variant adds* below); the
 kernel is the only axis of difference.
-
-> **`:lts-hwe` is the daily driver.** It now tracks the **latest stable Fedora
-> release's kernel** (not the older fc43 kernel upstream pins) — detected
-> dynamically, so it follows Fedora 45/46/… automatically.
 
 Images are rebuilt **nightly** by GitHub Actions (and on every push). **Nothing
 version-specific is hardcoded** — the el version (`rpm -E %rhel`), the latest
@@ -47,10 +58,10 @@ Image refs: **`ghcr.io/napanto/bluefin-dx-custom:<tag>`** (plus date-stamped
 Pick a variant and switch:
 
 ```bash
-# the daily driver (fc43 HWE kernel, zfs kept)
+# latest-stable-Fedora HWE kernel (zfs rebuilt)
 sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts-hwe
 
-# stock el10 kernel
+# the base's Fedora coreos-stable kernel, untouched (zfs kept)
 sudo bootc switch ghcr.io/napanto/bluefin-dx-custom:lts
 
 # CentOS Stream 10 realtime kernel (latency, not gaming; zfs dropped)
@@ -148,12 +159,18 @@ sudo bootc rollback                                                   # previous
 - **`:lts-rt` / `:lts-vanilla-rt` are realtime kernels.** RT trades throughput
   for determinism — they are for **low-latency** workloads (audio, control), not
   gaming, where the stock or HWE kernel will perform better.
-- **`:lts-hwe` now tracks the latest stable Fedora kernel.** Upstream grafts an
-  *older* Fedora kernel (fc43 / `6.19`) onto the el10 base; this image **swaps it
-  for the current latest-stable Fedora kernel** (fc44 / `7.0.x` and onward,
-  detected dynamically) and aligns the kernel-coupled userspace to that same
-  `fc<latest>` NEVRA from Koji, failing the build loudly if it can't. See
-  *How the hwe kernel swap works* below.
+- **`:lts` (stock) keeps the base's Fedora kernel but must align userspace.**
+  The projectbluefin base ships its coreos-stable Fedora kernel with **no
+  `perf` at all** (and an el10 userspace that couldn't match it anyway), so
+  `kernel.sh` fetches `perf`/`kernel-tools`/… at the base kernel's **exact fc
+  NEVRA** from Koji and `kernel_post.sh` swaps in that same fc release's
+  `llvm-libs` — the base kernel's fc release is derived from the kernel itself,
+  since upstream's pin can lag the newest Fedora GA.
+- **`:lts-hwe` tracks the latest stable Fedora kernel.** Upstream pins the
+  coreos-stable kernel it validated; this image **swaps it for the current
+  latest-stable Fedora kernel** (detected dynamically) and aligns the
+  kernel-coupled userspace to that same `fc<latest>` NEVRA from Koji, failing
+  the build loudly if it can't. See *How the hwe kernel swap works* below.
 
 ---
 
@@ -161,6 +178,16 @@ sudo bootc rollback                                                   # previous
 
 The additions are kernel-independent and applied to **all five** variants:
 
+- **The dx developer overlay** (`build_files/dx.sh` + `files/dx/`): replicates
+  the discontinued upstream `-dx` layer, mirroring upstream's dx overrides
+  verbatim — **VS Code** (Microsoft repo), the **docker-ce** stack
+  (docker-ce/cli/model-plugin/containerd/buildx/compose), **libvirt/KVM**
+  (`libvirt libvirt-daemon-kvm libvirt-nss virt-install` +
+  `ublue-os-libvirt-workarounds` from the ublue-os/packages COPR, el10 chroot
+  `epel-10`), the **cockpit** dx set, `podman.socket`/`docker.socket` enabled,
+  the VS Code skel settings, and the `20-dx.sh` privileged-setup hook (creates
+  the `docker` group, adds wheel users to it). All third-party repos are left
+  **disabled** on the final image.
 - **Packages** (`build_files/common.sh` → `### PACKAGES`):
   `pcsc-lite-acsccid` (from COPR `acshk/acsccid`, enabled only during install
   then disabled), `pam-u2f`, `linuxconsoletools`, a profiling/observability
@@ -180,10 +207,11 @@ The additions are kernel-independent and applied to **all five** variants:
   (one line: `ntsync`) so the in-kernel **ntsync** driver autoloads and
   `/dev/ntsync` appears for Wine/Proton. Installed in **every** tag. **Caveat:**
   the ntsync driver was mainlined in **Linux 6.14**, so it is **inert on the
-  el10 `6.12.x` kernels** (`:lts`, `:lts-rt`) — those lack `CONFIG_NTSYNC`
-  (verified absent, not backported), so the package installs but `/dev/ntsync`
-  never appears. It **works** on `:lts-hwe` (latest-Fedora `7.0.x`),
-  `:lts-vanilla` and `:lts-vanilla-rt` (mainline ≥ 6.14).
+  el10 `6.12.x` RT kernel** (`:lts-rt`) — it lacks `CONFIG_NTSYNC` (verified
+  absent, not backported), so the package installs but `/dev/ntsync` never
+  appears. It **works** on `:lts` (base Fedora `7.0.x` since the projectbluefin
+  migration), `:lts-hwe` (latest-Fedora), `:lts-vanilla` and `:lts-vanilla-rt`
+  (mainline ≥ 6.14).
 - **ZFS** (`build_files/zfs.sh`): OpenZFS rebuilt from source against the variant's
   kernel where the base `kmod-zfs` no longer matches (see *Caveats* above).
 - **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
@@ -207,11 +235,14 @@ build_files/
                            #   Koji fetch, fcN repo, COPR, versionlock, OpenZFS ref pick
   kernel.sh                # dispatch on $KERNEL_FLAVOR: stock|hwe|rt-el10|vanilla|vanilla-rt
   common.sh                # shared additions: PACKAGES + EXTRA TOOLS + ntsync + CIE assert
+  dx.sh                    # replicate the discontinued upstream -dx overlay
   kernel_post.sh           # post-common per-flavor fix-up (Fedora llvm-libs swap for perf)
   zfs.sh                   # rebuild OpenZFS (kmod + userspace) against the final kernel
   hid-tmff2.sh             # build the FFB kmod against the now-final kernel
 files/udev/                # udev rules COPY'd for all variants
-.github/workflows/build.yml  # matrix over the 5 {tag, base, flavor, zfs_require}
+files/dx/                  # dx system files (VS Code skel settings, docker-group hook)
+.github/workflows/build.yml  # Resolve base (amd64 digest) + matrix over the 5
+                             #   {tag, flavor, zfs_require}
 ```
 
 **Build order matters.** The Containerfile runs `kernel.sh` **first** (it sets
@@ -245,11 +276,14 @@ lint`.
 
 ```bash
 podman build \
-  --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts-hwe \
-  --build-arg KERNEL_FLAVOR=hwe \
+  --build-arg BASE_IMAGE=ghcr.io/projectbluefin/bluefin-lts:stable \
+  --build-arg KERNEL_FLAVOR=stock \
   --build-arg ZFS_REQUIRE=1 \
-  -t ghcr.io/napanto/bluefin-dx-custom:lts-hwe .
+  -t ghcr.io/napanto/bluefin-dx-custom:lts .
 ```
+
+(If `:stable` is currently the wrong arch — see the workflow's *Resolve base*
+step — use `:lts` / `:10` or an explicit amd64 digest.)
 
 `BASE_IMAGE` / `KERNEL_FLAVOR` / `ZFS_REQUIRE` triples per tag are in the table at
 the top of the `Containerfile` (and the workflow matrix). `ZFS_REQUIRE=1` makes a
@@ -330,7 +364,7 @@ build):
 
 | Tag | Kernel | ZFS |
 | --- | --- | --- |
-| `:lts` | el10 `6.12.x` | **kept** — base `kmod-zfs` `2.3.7` (kernel untouched) |
+| `:lts` | base Fedora coreos-stable (fc44 `7.0.x`) | **kept** — base `kmod-zfs` (kernel untouched; source-rebuild fallback if a future base ships none) |
 | `:lts-hwe` | fc44 `7.0.12` | **built** — OpenZFS `zfs-2.4.3` (stable, max `7.0`) |
 | `:lts-rt` | el10-rt `6.12.x`+rt | **built** — OpenZFS `zfs-2.4.3`; PREEMPT_RT does **not** trip the GPL-symbol wall for this kernel |
 | `:lts-vanilla` | mainline `7.1.1` | **skipped (gated)** — even OpenZFS `master` fails `configure` on the `7.1.1` block-device API (`bops->check_events()`); auto-recovers when OpenZFS catches up |
