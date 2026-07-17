@@ -74,6 +74,15 @@ dnf -y install --setopt=install_weak_deps=False \
 #                               (game's Flatpak Mesa 26.x vs box Mesa 25.3) still
 #                               unsolved; the host loader only helped host-side
 #                               hello_xr render correctly.
+#   openxr-devel             -- ships the UNVERSIONED dev symlink
+#                               /usr/lib64/libopenxr_loader.so -> .so.1. xrizer
+#                               dlopen()s the bare name "libopenxr_loader.so"
+#                               (NOT the .so.1 SONAME), so the runtime `openxr`
+#                               pkg alone is not enough: without this symlink it
+#                               panics "Failed to load OpenXR loader" and every
+#                               OpenVR game (Half-Life: Alyx via Proton, etc.)
+#                               dies at VR_Init. The header/pkgconfig files it
+#                               also drags in are harmless dead weight.
 #
 # Already provided by the base, so do NOT re-add: mesa-vulkan-drivers (RADV ICD),
 # numactl, pipewire-utils, pciutils, usbutils, mesa-dri-drivers, util-linux,
@@ -97,6 +106,7 @@ dnf -y install --setopt=install_weak_deps=False \
 #     jstest/jscal/evdev-joystick/fftest. Adding it would conflict for no gain.
 dnf -y install --setopt=install_weak_deps=False \
     openxr \
+    openxr-devel \
     vulkan-tools \
     vulkan-validation-layers \
     hwloc
