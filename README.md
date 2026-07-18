@@ -11,13 +11,17 @@ the kernel-coupled userspace: `perf`, `kernel-tools`, …) is handled.
 > `ghcr.io/ublue-os/bluefin-dx:lts*` bases are legacy, the **`-dx` images were
 > discontinued** (upstream's replacement, `ujust devmode`, is runtime-only —
 > groups/brew/Lima — and does *not* bake docker/VS Code/libvirt into the
-> image), and the new `ghcr.io/projectbluefin/bluefin-lts` base ships a
+> image), and most `ghcr.io/projectbluefin/bluefin-lts` tags currently ship a
 > **Fedora ("coreos-stable") kernel** on the el10 userspace instead of the el10
-> kernel. This repo therefore (a) builds every variant on the projectbluefin
-> base (tag resolved at build time — see the workflow's *Resolve base* step:
-> the upstream floating tags are single-arch and have pointed at the wrong
-> arch), (b) replicates the dx overlay itself (`build_files/dx.sh`), and (c)
-> treats `stock` as "keep the base's Fedora kernel, align userspace to it".
+> kernel — a transitional tag mess: per the maintainer (2026-07-18) the 6.12
+> CentOS kernel **stays** ("it's our only guaranteed ZFS") pending a tag
+> reorganization. This repo therefore (a) builds every variant on the
+> projectbluefin base (tag resolved at build time — see the workflow's
+> *Resolve base* step: the upstream floating tags are single-arch and have
+> pointed at the wrong arch), (b) replicates the dx overlay itself
+> (`build_files/dx.sh`), and (c) has `stock` **enforce** the original CentOS
+> el10 kernel itself, so `:lts` is 6.12 + ZFS no matter which kernel any base
+> tag carries.
 
 ## The five variants
 
@@ -26,7 +30,7 @@ falling back to `lts` → `10` if `stable` doesn't currently provide amd64).
 
 | Tag | Kernel | Kernel-coupled userspace | ZFS |
 | --- | --- | --- | --- |
-| **`:lts`** | the base's **Fedora coreos-stable** kernel (unchanged; fc44 `7.0.x` as of writing) | aligned to the **base kernel's** fc NEVRA from Koji | **kept** (base `kmod-zfs`, matches the untouched kernel) |
+| **`:lts`** | the **original CentOS el10 `6.12.x`** kernel, **enforced** (kept if the base ships it, installed from the CentOS repos if the base ships the Fedora kernel) | el10 — matches, **no swap** | **guaranteed** — base `kmod-zfs` kept (el10 base) or **rebuilt** against the el kernel |
 | **`:lts-rt`** | CentOS Stream 10 **`kernel-rt`** (el10) | el10 — matches, **no swap** | **rebuilt** from source |
 | **`:lts-hwe`** | **latest stable Fedora** kernel (detected dynamically) | swapped to the same **`fc<latest>`** NEVRA | **gated** — rebuilt when OpenZFS supports the kernel (7.1.x currently doesn't build) |
 | **`:lts-vanilla`** | latest **vanilla** COPR `kernel` (`*.vanilla.fc<latest>`) | realigned to the **vanilla** NEVRA | **gated** — no OpenZFS supports `7.1.x` yet |
@@ -161,13 +165,15 @@ sudo bootc rollback                                                   # previous
 - **`:lts-rt` / `:lts-vanilla-rt` are realtime kernels.** RT trades throughput
   for determinism — they are for **low-latency** workloads (audio, control), not
   gaming, where the stock or HWE kernel will perform better.
-- **`:lts` (stock) keeps the base's Fedora kernel but must align userspace.**
-  The projectbluefin base ships its coreos-stable Fedora kernel with **no
-  `perf` at all** (and an el10 userspace that couldn't match it anyway), so
-  `kernel.sh` fetches `perf`/`kernel-tools`/… at the base kernel's **exact fc
-  NEVRA** from Koji and `kernel_post.sh` swaps in that same fc release's
-  `llvm-libs` — the base kernel's fc release is derived from the kernel itself,
-  since upstream's pin can lag the newest Fedora GA.
+- **`:lts` (stock) enforces the original CentOS el10 `6.12.x` kernel.**
+  Upstream's tags are mid-reorganization (most currently carry the Fedora
+  coreos-stable kernel; the maintainer confirmed 6.12 stays as their
+  guaranteed-ZFS line). `stock` doesn't trust the tag: if the base kernel is
+  already el10 it keeps it untouched (original behavior); otherwise it erases
+  the Fedora kernel and installs the latest CentOS `kernel` from the base's
+  own repos (local-RPM install to sidestep the base's `installonlypkgs=''`
+  filter), with the matching el10 `perf`/`kernel-tools` — no Fedora
+  userspace/llvm swap either way.
 - **`:lts-hwe` tracks the latest stable Fedora kernel.** Upstream pins the
   coreos-stable kernel it validated; this image **swaps it for the current
   latest-stable Fedora kernel** (detected dynamically) and aligns the
@@ -209,11 +215,10 @@ The additions are kernel-independent and applied to **all five** variants:
   (one line: `ntsync`) so the in-kernel **ntsync** driver autoloads and
   `/dev/ntsync` appears for Wine/Proton. Installed in **every** tag. **Caveat:**
   the ntsync driver was mainlined in **Linux 6.14**, so it is **inert on the
-  el10 `6.12.x` RT kernel** (`:lts-rt`) — it lacks `CONFIG_NTSYNC` (verified
-  absent, not backported), so the package installs but `/dev/ntsync` never
-  appears. It **works** on `:lts` (base Fedora `7.0.x` since the projectbluefin
-  migration), `:lts-hwe` (latest-Fedora), `:lts-vanilla` and `:lts-vanilla-rt`
-  (mainline ≥ 6.14).
+  el10 `6.12.x` kernels** (`:lts`, `:lts-rt`) — they lack `CONFIG_NTSYNC`
+  (verified absent, not backported), so the package installs but `/dev/ntsync`
+  never appears. It **works** on `:lts-hwe` (latest-Fedora), `:lts-vanilla`
+  and `:lts-vanilla-rt` (mainline ≥ 6.14).
 - **ZFS** (`build_files/zfs.sh`): OpenZFS rebuilt from source against the variant's
   kernel where the base `kmod-zfs` no longer matches (see *Caveats* above).
 - **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
@@ -366,7 +371,7 @@ build):
 
 | Tag | Kernel | ZFS |
 | --- | --- | --- |
-| `:lts` | base Fedora coreos-stable (fc44 `7.0.x`) | **kept** — base `kmod-zfs` (kernel untouched; source-rebuild fallback if a future base ships none) |
+| `:lts` | CentOS el10 `6.12.x` (enforced) | **guaranteed** — base `kmod-zfs` kept when the base kernel is el10; **rebuilt** from source against the el kernel when stock had to swap out a Fedora base kernel |
 | `:lts-hwe` | latest Fedora (`7.1.x` as of 2026-07-18) | **skipped (gated)** — `7.1.x` is above what any OpenZFS compiles against (same gap as the vanilla tags); auto-recovers |
 | `:lts-rt` | el10-rt `6.12.x`+rt | **built** — OpenZFS `zfs-2.4.3`; PREEMPT_RT does **not** trip the GPL-symbol wall for this kernel |
 | `:lts-vanilla` | mainline `7.1.1` | **skipped (gated)** — even OpenZFS `master` fails `configure` on the `7.1.1` block-device API (`bops->check_events()`); auto-recovers when OpenZFS catches up |
@@ -381,9 +386,10 @@ build):
 `vanilla*`), the workflow sets `ZFS_REQUIRE=0`, so if the build genuinely can't
 produce a loadable `zfs.ko` (kernel above even `master`'s ceiling, or a PREEMPT_RT
 GPL-only-symbol `modpost` failure) the variant ships **without** ZFS and the build
-**stays green** — it is never faked. For `:lts` (base kernel + base `kmod-zfs`)
-the workflow sets `ZFS_REQUIRE=1`, so a missing ZFS there is a **hard build
-failure**.
+**stays green** — it is never faked. For `:lts` (the enforced el10 `6.12`
+kernel — upstream's own "guaranteed ZFS" line — with the base `kmod-zfs` kept
+or OpenZFS rebuilt against it) the workflow sets `ZFS_REQUIRE=1`, so a missing
+ZFS there is a **hard build failure**.
 
 ---
 

@@ -204,12 +204,12 @@ cd /; rm -rf "${EXTRA_WORK}"
 # We pull it from the same DISABLED Fedora repo pattern as the extra tools.
 #
 # CAVEAT (documented): the ntsync KERNEL DRIVER was mainlined in Linux 6.14. So:
-#   * inert on the el<N> 6.12.x RT kernel (:lts-rt) -- it lacks CONFIG_NTSYNC
-#     (verified absent, not backported), so the module won't exist and
-#     /dev/ntsync won't appear. The package installs fine but does nothing.
-#   * functional on :lts (the base's Fedora coreos-stable kernel since the
-#     projectbluefin migration), :lts-hwe (latest-Fedora, CONFIG_NTSYNC=m),
-#     :lts-vanilla and :lts-vanilla-rt (mainline >= 6.14).
+#   * inert on the el<N> 6.12.x kernels (:lts -- stock enforces the CentOS
+#     6.12 kernel -- and :lts-rt) -- they lack CONFIG_NTSYNC (verified absent,
+#     not backported), so the module won't exist and /dev/ntsync won't appear.
+#     The package installs fine but does nothing.
+#   * functional on :lts-hwe (latest-Fedora, CONFIG_NTSYNC=m), :lts-vanilla
+#     and :lts-vanilla-rt (mainline >= 6.14).
 # We install it EVERYWHERE so every variant is ready the moment its kernel
 # supports ntsync; it is harmless where inert.
 write_fedora_repo fxntsync "${FREL}"

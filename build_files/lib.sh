@@ -270,6 +270,24 @@ ensure_versionlock() {
     dnf versionlock --help >/dev/null 2>&1
 }
 
+# --- build parallelism -------------------------------------------------------
+
+# Print a memory-safe parallel-job count for big compiles: min(nproc,
+# MemAvailable/2GiB, floor 1). Rationale: `make -j$(nproc)` on a 32-thread
+# workstation spawns 32 compilers at ~0.5-1 GiB each and can OOM the whole
+# machine (it froze a 32 GiB host during a local OpenZFS build, 2026-07-18);
+# CI runners (4 cores / 16 GiB) are unaffected by the cap.
+build_jobs() {
+    local cpus mem_kb mem_jobs jobs
+    cpus="$(nproc 2>/dev/null || echo 4)"
+    mem_kb="$(grep -i '^MemAvailable:' /proc/meminfo 2>/dev/null | grep -oE '[0-9]+' || echo 8388608)"
+    mem_jobs=$(( mem_kb / 2097152 ))   # 2 GiB per job
+    [ "${mem_jobs}" -ge 1 ] || mem_jobs=1
+    jobs="${cpus}"
+    [ "${mem_jobs}" -lt "${jobs}" ] && jobs="${mem_jobs}"
+    printf '%s' "${jobs}"
+}
+
 # --- toolchain alignment for out-of-tree module builds -----------------------
 
 # Print the GCC MAJOR version the installed kernel was built with, read from the

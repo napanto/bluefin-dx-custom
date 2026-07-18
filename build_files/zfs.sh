@@ -14,9 +14,11 @@
 #   * install them, verify zfs.ko vermagic == kernel, and that depmod resolves it.
 #
 # POLICY per flavor:
-#   stock        the base already ships a kmod-zfs MATCHING the el<N> kernel
-#                (kernel untouched) -> KEEP it, do nothing here (only verify it's
-#                present). Rebuilding would be pointless and risk breaking it.
+#   stock        if the base kernel was KEPT (el<N> base) its kmod-zfs still
+#                matches -> KEEP it, do nothing here. If stock had to swap the
+#                base's Fedora kernel for the CentOS el<N> one, kernel.sh
+#                dropped the base kmod -> fall through and REBUILD against the
+#                el kernel (stable OpenZFS supports 6.12).
 #   hwe          kernel swapped to fc<latest> -> REBUILD against the new kernel.
 #   rt-el10      kernel-rt -> REBUILD against the RT kernel (PREEMPT_RT may break
 #                the build/load -- feasibility-gated, see ZFS_REQUIRE below).
@@ -65,7 +67,7 @@ zfs_giveup() {
 # stock: keep the base's matching kmod-zfs. Just verify it's present + loadable.
 # ---------------------------------------------------------------------------
 if [ "${FLAVOR}" = "stock" ]; then
-    echo "--- stock: keeping base kmod-zfs (kernel untouched) ---"
+    echo "--- stock: keep base kmod-zfs if it matches ${KVER}, else rebuild ---"
     if rpm -q kmod-zfs >/dev/null 2>&1 && rpm -q zfs >/dev/null 2>&1; then
         # The base kmod targets the base kernel; confirm a zfs.ko exists for it.
         if find "/usr/lib/modules/${KVER}" -name 'zfs.ko*' 2>/dev/null | grep -q .; then
@@ -75,9 +77,11 @@ if [ "${FLAVOR}" = "stock" ]; then
         fi
         echo "WARN: base kmod-zfs installed but no zfs.ko under /usr/lib/modules/${KVER}; rebuilding"
     else
-        echo "WARN: stock base unexpectedly has no kmod-zfs; rebuilding from source"
+        # Expected when kernel.sh swapped the base's Fedora kernel for the el
+        # one (it drop_zfs'd the fc-built kmod); rebuild against ${KVER}.
+        echo "--- no (matching) base kmod-zfs for ${KVER}; rebuilding from source ---"
     fi
-    # fall through to a source rebuild as a safety net.
+    # fall through to a source rebuild.
 fi
 
 # ---------------------------------------------------------------------------
@@ -157,7 +161,7 @@ AUTOPOINT=true ./autogen.sh \
 
 # Build everything (userspace libs/CLIs + the kernel module). If modpost hits the
 # PREEMPT_RT GPL-only-symbol wall (rt kernels), it blows up here -> feasibility gate.
-if ! make -j"$(nproc)" 2>&1 | tee /tmp/zfs-build.log; then
+if ! make -j"$(build_jobs)" 2>&1 | tee /tmp/zfs-build.log; then
     if grep -qiE 'GPL-incompatible|GPL-only symbol' /tmp/zfs-build.log; then
         zfs_giveup "preempt_rt_gpl_symbol_wall"
     fi

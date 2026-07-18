@@ -13,8 +13,11 @@
 #                   variant builds on ghcr.io/projectbluefin/bluefin-lts; the
 #                   old ghcr.io/ublue-os/bluefin-dx:lts* bases are legacy. The
 #                   -dx images are GONE upstream (build_files/dx.sh replicates
-#                   that overlay), and the new base ships a FEDORA
-#                   ("coreos-stable") kernel, not el10 -- see kernel.sh.
+#                   that overlay), and most base tags currently ship a FEDORA
+#                   ("coreos-stable") kernel while upstream sorts out its tag
+#                   scheme (6.12 stays per the maintainer, 2026-07-18) -- the
+#                   stock flavor therefore ENFORCES the CentOS el10 kernel
+#                   itself; see kernel.sh.
 #                   NOTE: the workflow resolves the tag at build time (the
 #                   upstream floating tags are single-arch and occasionally
 #                   point at the wrong arch; see build.yml "Resolve base").

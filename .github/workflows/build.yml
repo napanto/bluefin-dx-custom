@@ -51,12 +51,14 @@ jobs:
           # base tag is resolved at build time by the "Resolve base" step below.
           #
           # zfs_require=1 makes a failed ZFS build a hard error for variants we
-          # EXPECT to have ZFS (stock keeps the base kernel, whose base kmod-zfs
-          # -- or a matching rebuild -- must exist). For the rt / hwe /
-          # vanilla-mainline kernels ZFS is feasibility-gated (PREEMPT_RT
-          # GPL-symbol risk; latest-Fedora/mainline may exceed what OpenZFS
-          # actually compiles against) -> zfs_require=0, so the build stays
-          # green and zfs.sh reports honestly whether it built.
+          # EXPECT to have ZFS (stock ENFORCES the original CentOS el10 6.12
+          # kernel -- upstream's own "guaranteed ZFS" line -- keeping the base
+          # kmod when the base kernel is el10 or rebuilding OpenZFS against the
+          # el kernel it installs). For the rt / hwe / vanilla-mainline kernels
+          # ZFS is feasibility-gated (PREEMPT_RT GPL-symbol risk;
+          # latest-Fedora/mainline may exceed what OpenZFS actually compiles
+          # against) -> zfs_require=0, so the build stays green and zfs.sh
+          # reports honestly whether it built.
           #
           # hwe moved 1 -> 0 on 2026-07-18: Fedora's latest kernel hit 7.1.x,
           # which no OpenZFS (stable max 7.0; master claims 7.1 but configure
@@ -147,11 +149,12 @@ jobs:
           echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
 
       # Sanity-check the freshly built image. perf must run and -- for the
-      # variants whose userspace tracks the kernel (stock + hwe + vanilla*;
-      # stock joined when the projectbluefin base moved to a Fedora kernel) --
-      # the perf/kernel-tools NEVRA must equal the kernel. For rt-el10 the
-      # el10 userspace matches the el10 RT kernel major, so we only require
-      # that perf runs and the hid-tmff2 module's vermagic matches the kernel.
+      # variants whose userspace tracks the kernel (hwe + vanilla*) -- the
+      # perf/kernel-tools NEVRA must equal the kernel. For stock/rt-el10 the
+      # el10 userspace matches the el10 kernel major, so we only require that
+      # perf runs and the hid-tmff2 module's vermagic matches the kernel;
+      # stock ADDITIONALLY must actually BE an el kernel (it enforces the
+      # original CentOS 6.12 kernel whatever the base tag shipped).
       - name: Verify image
         run: |
           set -euxo pipefail
@@ -181,12 +184,17 @@ jobs:
             [ -f "$mod" ] || { echo "MISSING kmod $mod"; exit 1; }
             vm=$(modinfo -F vermagic "$mod" | awk "{print \$1}")
             [ "$vm" = "$KVER" ] || { echo "vermagic $vm != kernel $KVER"; exit 1; }
-            # For kernel-tracking flavors, perf NEVRA must equal the kernel.
-            # stock joined this list with the projectbluefin migration: the new
-            # base ships a Fedora (coreos-stable) kernel and kernel.sh aligns
-            # the userspace to its exact NEVRA.
+            # stock enforces the ORIGINAL CentOS el kernel: hard-fail if the
+            # built image somehow carries anything else.
             case "$FLAVOR" in
-              stock|hwe|vanilla|vanilla-rt)
+              stock)
+                echo "$KVER" | grep -q "\.el" \
+                  || { echo "stock expects an el kernel, got $KVER"; exit 1; }
+                ;;
+            esac
+            # For kernel-tracking flavors, perf NEVRA must equal the kernel.
+            case "$FLAVOR" in
+              hwe|vanilla|vanilla-rt)
                 for p in perf python3-perf kernel-tools kernel-tools-libs libperf; do
                   v=$(rpm -q --qf "%{VERSION}-%{RELEASE}" "$p")
                   [ "$v" = "$KVR" ] || { echo "MISMATCH: $p=$v kernel=$KVR"; exit 1; }
@@ -222,7 +230,7 @@ jobs:
             command -v tuna >/dev/null || { echo "MISSING tuna"; exit 1; }
 
             # ntsync autoload drop-in must be present in EVERY tag (inert on
-            # kernels < 6.14, i.e. the el<N> 6.12 rt kernel).
+            # kernels < 6.14, i.e. the el<N> 6.12 stock/rt kernels).
             [ -f /usr/lib/modules-load.d/ntsync.conf ] \
               || { echo "MISSING ntsync.conf"; exit 1; }
             grep -qx ntsync /usr/lib/modules-load.d/ntsync.conf \

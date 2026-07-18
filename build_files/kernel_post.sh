@@ -5,12 +5,11 @@
 #
 # Runs AFTER common.sh, BEFORE zfs.sh and hid-tmff2.sh.
 #
-# The `stock`, `hwe`, `vanilla` and `vanilla-rt` flavors all need this: their
+# The `hwe`, `vanilla` and `vanilla-rt` flavors all need this: their
 # Fedora-built perf links the Fedora libLLVM symbol set (targets el<N>'s LLVM
-# omits, e.g. XCore). (`stock` joined this list with the projectbluefin
-# migration: the new base ships a Fedora coreos-stable kernel, so stock's perf
-# is Fedora-built too -- at the BASE kernel's fc release, not necessarily the
-# latest GA.) The Fedora llvm-libs swap MUST be the LAST package operation, because
+# omits, e.g. XCore). (`stock` does NOT: it enforces the CentOS el<N> kernel
+# with the matching el perf, whatever kernel the base tag shipped.)
+# The Fedora llvm-libs swap MUST be the LAST package operation, because
 # common.sh installs bcc, which drags in the el<N> clang-libs + llvm-libs.
 # Swapping llvm-libs to the Fedora build last (erasing the now-unsatisfiable el<N>
 # clang-libs) leaves: Fedora llvm-libs, no clang-libs, perf runnable, bcc still
@@ -20,8 +19,8 @@
 # llvm-libs must come from the SAME Fedora release, so kernel_post pulls the
 # llvm-libs from fc<latest>, matching the kernel kernel.sh installed.
 #
-# rt-el10 uses the el<N> perf, which links the el<N> llvm already present --
-# no swap, just a perf-runs sanity check.
+# stock/rt-el10 use the el<N> perf, which links the el<N> llvm already present
+# -- no swap, just a perf-runs sanity check.
 
 set -euxo pipefail
 
@@ -34,14 +33,13 @@ ARCH="$(arch)"
 echo "=== kernel_post.sh: flavor=${FLAVOR} ==="
 
 case "${FLAVOR}" in
-    stock|hwe|vanilla|vanilla-rt)
+    hwe|vanilla|vanilla-rt)
         # perf NEVRA (the kernel version line, for the perf --version grep).
         PERF_V="$(rpm -q --qf '%{VERSION}' perf)"
         # The llvm-libs must come from the SAME Fedora release the installed perf
         # was built for -- derive it from perf's own release tag rather than
-        # latest_fedora(): for hwe/vanilla* they coincide, but for stock (the
-        # base's coreos-stable kernel since the projectbluefin migration) the
-        # base can pin an OLDER Fedora than the current GA.
+        # latest_fedora() (they normally coincide for hwe/vanilla*, but perf's
+        # own tag is authoritative if a swap ever lands on an older release).
         FREL="$(rpm -q --qf '%{RELEASE}' perf | grep -oE 'fc[0-9]+' | grep -oE '[0-9]+' || true)"
         if [ -z "${FREL}" ]; then
             FREL="$(latest_fedora)" || { echo "FATAL: cannot derive perf's Fedora release"; exit 1; }
@@ -78,7 +76,7 @@ case "${FLAVOR}" in
         cd /; rm -rf "${WORK}"
         echo "${FLAVOR} post OK: llvm-libs=${L}, perf runs and reports ${PERF_V}"
         ;;
-    rt-el10)
+    stock|rt-el10)
         echo "--- ${FLAVOR}: no post-common kernel fix-up needed (el perf+llvm match) ---"
         # Sanity: perf should run for these too (el perf + el llvm).
         perf --version || { echo "FATAL: perf does not run for ${FLAVOR}"; exit 1; }
