@@ -95,10 +95,15 @@ isolated for RT userspace (nohz_full).
  static u32 drm_sched_available_credits(struct drm_gpu_scheduler *sched)
  {
  	u32 credits;
-@@ -1411,6 +1466,7 @@
+@@ -1411,6 +1466,12 @@
  	if (args->submit_worker) {
  		sched->submit_worker = args->submit_worker;
  		sched->own_submit_wq = false;
++		/* Barrier vs the worker's own kthread_affine_node() on its first
++		 * wake-up, which otherwise races -- and often beats -- the apply
++		 * below. Flushing waits until the worker has run past that affinity
++		 * reset, so our override is guaranteed to win. */
++		kthread_flush_worker(sched->submit_worker);
 +		drm_sched_kthread_apply_cpus(sched->submit_worker->task);
  	} else if (args->submit_wq) {
  		sched->submit_wq = args->submit_wq;
