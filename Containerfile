@@ -141,6 +141,16 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/hid-tmff2.sh
 
 # ============================================================================
+# STEP 6: drm-sched kthread submission backend (vanilla* only) -- rebuild
+# gpu-sched.ko + amdgpu.ko with the opt-in RT `amdgpu.submit_kthread` patches so
+# GPU submission runs on SCHED_FIFO "sub:<ring>" kthreads (VR latency). No-op for
+# stock/hwe/rt-el10. Must run AFTER hid-tmff2 -- it transiently patches the
+# kernel-devel headers (restored on exit), so keep it last among kmod steps.
+# ============================================================================
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/drm-sched-kthread.sh
+
+# ============================================================================
 # ### FINALIZE
 # ============================================================================
 # Tidy build-time logs/caches (quiets the bootc-lint var-log warning) and drop

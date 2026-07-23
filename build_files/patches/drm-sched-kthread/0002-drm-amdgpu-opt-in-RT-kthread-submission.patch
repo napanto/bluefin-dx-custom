@@ -1,0 +1,153 @@
+From: Antonio Napolitano <anton@polit.no>
+Subject: [PATCH 2/2] drm/amdgpu: opt-in RT kthread submission for latency-critical rings
+
+Add amdgpu.submit_kthread (0 = off (default), 1 = gfx+compute rings,
+2 = all rings). When enabled, each selected ring gets a dedicated
+kthread_worker named "sub:<ring>" at SCHED_FIFO 50 (sched_set_fifo())
+and the DRM scheduler submits on it instead of the ordered workqueue.
+Userspace can retune the priority with chrt. Falls back to the
+workqueue if worker creation fails.
+
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+@@ -267,6 +267,7 @@
+ 
+ extern int amdgpu_wbrf;
+ extern int amdgpu_user_queue;
++extern int amdgpu_submit_kthread;
+ 
+ extern uint amdgpu_hdmi_hpd_debounce_delay_ms;
+ 
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -245,6 +245,7 @@
+ int amdgpu_umsch_mm_fwlog;
+ int amdgpu_rebar = -1; /* auto */
+ int amdgpu_user_queue = -1;
++int amdgpu_submit_kthread;
+ uint amdgpu_hdmi_hpd_debounce_delay_ms;
+ 
+ DECLARE_DYNDBG_CLASSMAP(drm_debug_classes, DD_CLASS_TYPE_DISJOINT_BITS, 0,
+@@ -1102,6 +1103,23 @@
+ MODULE_PARM_DESC(user_queue, "Enable user queues (-1 = auto (default), 0 = disable, 1 = enable, 2 = enable UQs and disable KQs)");
+ module_param_named(user_queue, amdgpu_user_queue, int, 0444);
+ 
++/**
++ * DOC: submit_kthread (int)
++ * Run GPU scheduler submission for latency-critical rings on a dedicated
++ * per-ring SCHED_FIFO kthread_worker instead of the ordered workqueue, so
++ * command submission cannot be starved by real-time userspace or heavy CFS
++ * load. The kthreads are created at SCHED_FIFO priority 50 and are named
++ * "sub:<ring>"; their priority can be adjusted from userspace with chrt.
++ * Possible values:
++ *
++ * - 0 = disabled, use ordered workqueues (default)
++ * - 1 = gfx and compute rings
++ * - 2 = all rings
++ */
++MODULE_PARM_DESC(submit_kthread,
++	"GPU scheduler submission on per-ring RT kthreads (0 = off (default), 1 = gfx+compute rings, 2 = all rings)");
++module_param_named(submit_kthread, amdgpu_submit_kthread, int, 0444);
++
+ /*
+  * DOC: hdmi_hpd_debounce_delay_ms (uint)
+  * HDMI HPD disconnect debounce delay in milliseconds.
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h
+@@ -420,6 +420,8 @@
+ 	int			hw_prio;
+ 	unsigned 		num_hw_submission;
+ 	atomic_t		*sched_score;
++	/* RT submission kthread (amdgpu.submit_kthread), NULL if unused */
++	struct kthread_worker	*submit_worker;
+ 
+ 	bool            is_sw_ring;
+ 	unsigned int    entry_index;
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+@@ -2217,6 +2217,24 @@
+ 	return r;
+ }
+ 
++/*
++ * amdgpu_ring_wants_submit_kthread - should this ring's scheduler submission
++ * run on a dedicated RT kthread instead of the ordered workqueue?
++ * Controlled by the amdgpu.submit_kthread module parameter.
++ */
++static bool amdgpu_ring_wants_submit_kthread(struct amdgpu_ring *ring)
++{
++	switch (amdgpu_submit_kthread) {
++	case 1:
++		return ring->funcs->type == AMDGPU_RING_TYPE_GFX ||
++		       ring->funcs->type == AMDGPU_RING_TYPE_COMPUTE;
++	case 2:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static int amdgpu_device_init_schedulers(struct amdgpu_device *adev)
+ {
+ 	struct drm_sched_init_args args = {
+@@ -2254,12 +2272,37 @@
+ 		args.credit_limit = ring->num_hw_submission;
+ 		args.score = ring->sched_score;
+ 		args.name = ring->name;
++		args.submit_worker = NULL;
++
++		if (!ring->submit_worker &&
++		    amdgpu_ring_wants_submit_kthread(ring)) {
++			struct kthread_worker *worker;
++
++			worker = kthread_run_worker(0, "sub:%s", ring->name);
++			if (IS_ERR(worker)) {
++				dev_warn(adev->dev,
++					 "ring %s: submit kthread creation failed (%ld), using workqueue\n",
++					 ring->name, PTR_ERR(worker));
++			} else {
++				sched_set_fifo(worker->task);
++				ring->submit_worker = worker;
++				args.submit_worker = worker;
++				dev_info(adev->dev,
++					 "ring %s: submission on RT kthread sub:%s (pid %d)\n",
++					 ring->name, ring->name,
++					 task_pid_nr(worker->task));
++			}
++		}
+ 
+ 		r = drm_sched_init(&ring->sched, &args);
+ 		if (r) {
+ 			dev_err(adev->dev,
+ 				"Failed to create scheduler on ring %s.\n",
+ 				ring->name);
++			if (ring->submit_worker) {
++				kthread_destroy_worker(ring->submit_worker);
++				ring->submit_worker = NULL;
++			}
+ 			return r;
+ 		}
+ 		r = amdgpu_uvd_entity_init(adev, ring);
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c
+@@ -32,6 +32,7 @@
+ #include <linux/atomic.h>
+ #include <linux/wait.h>
+ #include <linux/kref.h>
++#include <linux/kthread.h>
+ #include <linux/slab.h>
+ #include <linux/firmware.h>
+ #include <linux/pm_runtime.h>
+@@ -596,6 +597,12 @@
+ 		if (ring->sched.ops)
+ 			drm_sched_fini(&ring->sched);
+ 
++		/* The scheduler is finished with the worker, drop it. */
++		if (ring->submit_worker) {
++			kthread_destroy_worker(ring->submit_worker);
++			ring->submit_worker = NULL;
++		}
++
+ 		for (j = 0; j <= ring->fence_drv.num_fences_mask; ++j)
+ 			dma_fence_put(ring->fence_drv.fences[j]);
+ 		kfree(ring->fence_drv.fences);

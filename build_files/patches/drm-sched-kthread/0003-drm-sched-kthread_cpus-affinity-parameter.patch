@@ -1,0 +1,136 @@
+From: Antonio Napolitano <anton@polit.no>
+Subject: [PATCH 3/3] drm/sched: add kthread_cpus parameter to restrict GPU kthread affinity
+
+Add gpu_sched.kthread_cpus=<cpulist> (same syntax as irqaffinity=). When
+set, drm_sched_init() restricts driver-provided submission kthread_workers
+to the given CPUs, and the exported drm_sched_kthread_apply_cpus() helper
+lets drivers apply the same policy to their other per-GPU kthreads —
+amdgpu applies it to the DRM vblank workers (created during display
+hw_init, before scheduler setup).
+
+The mask is applied with set_cpus_allowed_ptr(), not kthread_bind_mask(),
+deliberately: it sets only the boot-time default and userspace can still
+retune affinity later (PF_NO_SETAFFINITY is not set). An unset parameter
+is a no-op; an invalid or fully-offline cpulist is warned once and
+ignored.
+
+Use case: NUMA machines running latency-critical VR, where GPU submission
+and vblank delivery should stay on the GPU-local node and off cores
+isolated for RT userspace (nohz_full).
+
+--- a/include/drm/gpu_scheduler.h
++++ b/include/drm/gpu_scheduler.h
+@@ -650,6 +650,10 @@
+ 
+ /* Scheduler operations */
+ 
++struct task_struct;
++
++int drm_sched_kthread_apply_cpus(struct task_struct *task);
++
+ int drm_sched_init(struct drm_gpu_scheduler *sched,
+ 		   const struct drm_sched_init_args *args);
+ 
+--- a/drivers/gpu/drm/scheduler/sched_main.c
++++ b/drivers/gpu/drm/scheduler/sched_main.c
+@@ -93,6 +93,61 @@
+ MODULE_PARM_DESC(sched_policy, "Specify the scheduling policy for entities on a run-queue, " __stringify(DRM_SCHED_POLICY_RR) " = Round Robin, " __stringify(DRM_SCHED_POLICY_FIFO) " = FIFO (default).");
+ module_param_named(sched_policy, drm_sched_policy, int, 0444);
+ 
++static char *drm_sched_kthread_cpus;
++
++/**
++ * DOC: kthread_cpus (charp)
++ * Allowed CPUs for GPU kthreads, in cpulist format (same syntax as the
++ * irqaffinity= kernel parameter, e.g. "0-7,16-23"). Applied to
++ * kthread_worker-backed submission threads when a driver passes one to
++ * drm_sched_init(); drivers may additionally apply it to their other
++ * per-GPU kthreads via drm_sched_kthread_apply_cpus() (amdgpu applies it
++ * to the DRM vblank workers). This only sets the boot-time affinity —
++ * userspace can still change it later with taskset/sched_setaffinity.
++ * Default: no restriction.
++ */
++MODULE_PARM_DESC(kthread_cpus,
++		 "Allowed CPUs for GPU kthreads, cpulist format like irqaffinity (default: no restriction)");
++module_param_named(kthread_cpus, drm_sched_kthread_cpus, charp, 0444);
++
++/**
++ * drm_sched_kthread_apply_cpus - apply the kthread_cpus policy to a task
++ * @task: kthread task to restrict
++ *
++ * Restricts @task to the CPUs given in the gpu_sched.kthread_cpus module
++ * parameter. No-op if the parameter is unset; an invalid or fully-offline
++ * cpulist is warned about once and ignored.
++ *
++ * Return: 0 on success or when the parameter is unset, negative error code
++ * if the affinity could not be applied.
++ */
++int drm_sched_kthread_apply_cpus(struct task_struct *task)
++{
++	static DEFINE_MUTEX(parse_lock);
++	static struct cpumask mask;
++	static int state = -1;	/* -1 = unparsed, 0 = unset/invalid, 1 = valid */
++
++	mutex_lock(&parse_lock);
++	if (state < 0) {
++		state = 0;
++		if (drm_sched_kthread_cpus) {
++			if (!cpulist_parse(drm_sched_kthread_cpus, &mask) &&
++			    cpumask_intersects(&mask, cpu_online_mask))
++				state = 1;
++			else
++				pr_warn("drm_sched: kthread_cpus '%s' invalid or fully offline, ignored\n",
++					drm_sched_kthread_cpus);
++		}
++	}
++	mutex_unlock(&parse_lock);
++
++	if (!state)
++		return 0;
++
++	return set_cpus_allowed_ptr(task, &mask);
++}
++EXPORT_SYMBOL(drm_sched_kthread_apply_cpus);
++
+ static u32 drm_sched_available_credits(struct drm_gpu_scheduler *sched)
+ {
+ 	u32 credits;
+@@ -1411,6 +1466,7 @@
+ 	if (args->submit_worker) {
+ 		sched->submit_worker = args->submit_worker;
+ 		sched->own_submit_wq = false;
++		drm_sched_kthread_apply_cpus(sched->submit_worker->task);
+ 	} else if (args->submit_wq) {
+ 		sched->submit_wq = args->submit_wq;
+ 		sched->own_submit_wq = false;
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+@@ -42,6 +42,7 @@
+ #include <drm/drm_client_event.h>
+ #include <drm/drm_crtc_helper.h>
+ #include <drm/drm_probe_helper.h>
++#include <drm/drm_vblank.h>
+ #include <drm/amdgpu_drm.h>
+ #include <linux/device.h>
+ #include <linux/vgaarb.h>
+@@ -2324,6 +2325,20 @@
+ 	if (adev->xcp_mgr)
+ 		amdgpu_xcp_update_partition_sched_list(adev);
+ 
++	/*
++	 * Cover this GPU's other latency-critical kthreads with the same
++	 * gpu_sched.kthread_cpus policy: the DRM vblank workers already exist
++	 * at this point (created during display hw_init, which precedes the
++	 * scheduler setup), so apply the mask to them here. The submission
++	 * kthreads are handled by drm_sched_init() itself.
++	 */
++	for (i = 0; i < (int)adev_to_drm(adev)->num_crtcs; i++) {
++		struct drm_vblank_crtc *vblank = &adev_to_drm(adev)->vblank[i];
++
++		if (vblank->worker)
++			drm_sched_kthread_apply_cpus(vblank->worker->task);
++	}
++
+ 	return 0;
+ }
+ 

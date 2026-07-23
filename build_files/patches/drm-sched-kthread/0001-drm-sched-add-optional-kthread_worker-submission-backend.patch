@@ -1,0 +1,272 @@
+From: Antonio Napolitano <anton@polit.no>
+Subject: [PATCH 1/2] drm/sched: add optional kthread_worker submission backend
+
+Since the conversion from per-ring kthreads to workqueues, drm-sched
+submission runs on SCHED_OTHER kworkers. Any SCHED_FIFO/RR userspace
+task can preempt them between vkQueueSubmit and hardware ring
+programming, adding milliseconds of latency that no workqueue attribute
+can remove (WQ_HIGHPRI is nice -20, still SCHED_OTHER; RT workqueue
+attrs have historically been rejected).
+
+For latency-critical rings (VR/XR compositors), allow a driver to pass
+a driver-owned kthread_worker in drm_sched_init_args instead of a
+workqueue. A kthread_worker is inherently ordered (single kthread), so
+the ordered-workqueue serialization guarantee is preserved, and its
+kthread can be given an RT policy by the driver or from userspace with
+chrt, so submission can compete with RT userspace. Drivers that pass
+nothing keep the ordered workqueue; Xe's 1:1 entity model is
+unaffected.
+
+--- a/include/drm/gpu_scheduler.h
++++ b/include/drm/gpu_scheduler.h
+@@ -29,6 +29,7 @@
+ #include <linux/completion.h>
+ #include <linux/xarray.h>
+ #include <linux/workqueue.h>
++#include <linux/kthread.h>
+ 
+ #define MAX_WAIT_SCHED_ENTITY_Q_EMPTY msecs_to_jiffies(1000)
+ 
+@@ -550,10 +551,19 @@
+  *                 waits on this wait queue until all the scheduled jobs are
+  *                 finished.
+  * @job_id_count: used to assign unique id to the each job.
+- * @submit_wq: workqueue used to queue @work_run_job and @work_free_job
++ * @submit_wq: workqueue used to queue @work_run_job and @work_free_job.
++ *             NULL if @submit_worker is used instead.
++ * @submit_worker: optional driver-owned kthread_worker used to queue
++ *                 @kwork_run_job and @kwork_free_job instead of @submit_wq.
++ *                 Allows the driver to run submission on a dedicated kthread
++ *                 (e.g. with real-time priority) for latency-critical rings.
+  * @timeout_wq: workqueue used to queue @work_tdr
+  * @work_run_job: work which calls run_job op of each scheduler.
+  * @work_free_job: work which calls free_job op of each scheduler.
++ * @kwork_run_job: kthread_worker counterpart of @work_run_job, used when
++ *                 @submit_worker is set.
++ * @kwork_free_job: kthread_worker counterpart of @work_free_job, used when
++ *                  @submit_worker is set.
+  * @work_tdr: schedules a delayed call to @drm_sched_job_timedout after the
+  *            timeout interval is over.
+  * @pending_list: the list of jobs which are currently in the job queue.
+@@ -581,9 +591,12 @@
+ 	wait_queue_head_t		job_scheduled;
+ 	atomic64_t			job_id_count;
+ 	struct workqueue_struct		*submit_wq;
++	struct kthread_worker		*submit_worker;
+ 	struct workqueue_struct		*timeout_wq;
+ 	struct work_struct		work_run_job;
+ 	struct work_struct		work_free_job;
++	struct kthread_work		kwork_run_job;
++	struct kthread_work		kwork_free_job;
+ 	struct delayed_work		work_tdr;
+ 	struct list_head		pending_list;
+ 	spinlock_t			job_list_lock;
+@@ -602,7 +615,14 @@
+  *
+  * @ops: backend operations provided by the driver
+  * @submit_wq: workqueue to use for submission. If NULL, an ordered wq is
+- *	       allocated and used.
++ *	       allocated and used. Ignored if @submit_worker is set.
++ * @submit_worker: optional kthread_worker to use for submission instead of a
++ *		   workqueue. Serialized like an ordered workqueue. The worker
++ *		   remains owned by the driver, which must not destroy it
++ *		   before drm_sched_fini() has returned. Intended for
++ *		   latency-critical rings whose submission must be able to
++ *		   compete with real-time userspace (the worker's kthread can
++ *		   be given an RT scheduling policy).
+  * @num_rqs: Number of run-queues. This may be at most DRM_SCHED_PRIORITY_COUNT,
+  *	     as there's usually one run-queue per priority, but may be less.
+  * @credit_limit: the number of credits this scheduler can hold from all jobs
+@@ -617,6 +637,7 @@
+ struct drm_sched_init_args {
+ 	const struct drm_sched_backend_ops *ops;
+ 	struct workqueue_struct *submit_wq;
++	struct kthread_worker *submit_worker;
+ 	struct workqueue_struct *timeout_wq;
+ 	u32 num_rqs;
+ 	u32 credit_limit;
+--- a/drivers/gpu/drm/scheduler/sched_main.c
++++ b/drivers/gpu/drm/scheduler/sched_main.c
+@@ -344,7 +344,12 @@
+  */
+ static void drm_sched_run_job_queue(struct drm_gpu_scheduler *sched)
+ {
+-	if (!drm_sched_is_stopped(sched))
++	if (drm_sched_is_stopped(sched))
++		return;
++
++	if (sched->submit_worker)
++		kthread_queue_work(sched->submit_worker, &sched->kwork_run_job);
++	else
+ 		queue_work(sched->submit_wq, &sched->work_run_job);
+ }
+ 
+@@ -354,7 +359,12 @@
+  */
+ static void drm_sched_run_free_queue(struct drm_gpu_scheduler *sched)
+ {
+-	if (!drm_sched_is_stopped(sched))
++	if (drm_sched_is_stopped(sched))
++		return;
++
++	if (sched->submit_worker)
++		kthread_queue_work(sched->submit_worker, &sched->kwork_free_job);
++	else
+ 		queue_work(sched->submit_wq, &sched->work_free_job);
+ }
+ 
+@@ -1202,14 +1212,15 @@
+ EXPORT_SYMBOL(drm_sched_pick_best);
+ 
+ /**
+- * drm_sched_free_job_work - worker to call free_job
++ * drm_sched_free_job - call free_job on the next finished job
+  *
+- * @w: free job work
++ * @sched: scheduler instance
++ *
++ * Common body of the free-job work item, shared by the workqueue and
++ * kthread_worker submission backends.
+  */
+-static void drm_sched_free_job_work(struct work_struct *w)
++static void drm_sched_free_job(struct drm_gpu_scheduler *sched)
+ {
+-	struct drm_gpu_scheduler *sched =
+-		container_of(w, struct drm_gpu_scheduler, work_free_job);
+ 	struct drm_sched_job *job;
+ 	bool have_more;
+ 
+@@ -1224,14 +1235,41 @@
+ }
+ 
+ /**
+- * drm_sched_run_job_work - worker to call run_job
++ * drm_sched_free_job_work - worker to call free_job
+  *
+- * @w: run job work
++ * @w: free job work
+  */
+-static void drm_sched_run_job_work(struct work_struct *w)
++static void drm_sched_free_job_work(struct work_struct *w)
+ {
+ 	struct drm_gpu_scheduler *sched =
+-		container_of(w, struct drm_gpu_scheduler, work_run_job);
++		container_of(w, struct drm_gpu_scheduler, work_free_job);
++
++	drm_sched_free_job(sched);
++}
++
++/**
++ * drm_sched_free_job_kwork - kthread_worker worker to call free_job
++ *
++ * @w: free job kthread work
++ */
++static void drm_sched_free_job_kwork(struct kthread_work *w)
++{
++	struct drm_gpu_scheduler *sched =
++		container_of(w, struct drm_gpu_scheduler, kwork_free_job);
++
++	drm_sched_free_job(sched);
++}
++
++/**
++ * drm_sched_run_job - select and run the next ready job
++ *
++ * @sched: scheduler instance
++ *
++ * Common body of the run-job work item, shared by the workqueue and
++ * kthread_worker submission backends.
++ */
++static void drm_sched_run_job(struct drm_gpu_scheduler *sched)
++{
+ 	struct drm_sched_entity *entity;
+ 	struct dma_fence *fence;
+ 	struct drm_sched_fence *s_fence;
+@@ -1287,6 +1325,32 @@
+ 	drm_sched_run_job_queue(sched);
+ }
+ 
++/**
++ * drm_sched_run_job_work - worker to call run_job
++ *
++ * @w: run job work
++ */
++static void drm_sched_run_job_work(struct work_struct *w)
++{
++	struct drm_gpu_scheduler *sched =
++		container_of(w, struct drm_gpu_scheduler, work_run_job);
++
++	drm_sched_run_job(sched);
++}
++
++/**
++ * drm_sched_run_job_kwork - kthread_worker worker to call run_job
++ *
++ * @w: run job kthread work
++ */
++static void drm_sched_run_job_kwork(struct kthread_work *w)
++{
++	struct drm_gpu_scheduler *sched =
++		container_of(w, struct drm_gpu_scheduler, kwork_run_job);
++
++	drm_sched_run_job(sched);
++}
++
+ static struct workqueue_struct *drm_sched_alloc_wq(const char *name)
+ {
+ #if (IS_ENABLED(CONFIG_LOCKDEP))
+@@ -1342,7 +1406,12 @@
+ 		return 0;
+ 	}
+ 
+-	if (args->submit_wq) {
++	sched->submit_worker = NULL;
++	sched->submit_wq = NULL;
++	if (args->submit_worker) {
++		sched->submit_worker = args->submit_worker;
++		sched->own_submit_wq = false;
++	} else if (args->submit_wq) {
+ 		sched->submit_wq = args->submit_wq;
+ 		sched->own_submit_wq = false;
+ 	} else {
+@@ -1372,6 +1441,8 @@
+ 	INIT_DELAYED_WORK(&sched->work_tdr, drm_sched_job_timedout);
+ 	INIT_WORK(&sched->work_run_job, drm_sched_run_job_work);
+ 	INIT_WORK(&sched->work_free_job, drm_sched_free_job_work);
++	kthread_init_work(&sched->kwork_run_job, drm_sched_run_job_kwork);
++	kthread_init_work(&sched->kwork_free_job, drm_sched_free_job_kwork);
+ 	atomic_set(&sched->_score, 0);
+ 	atomic64_set(&sched->job_id_count, 0);
+ 	sched->pause_submit = false;
+@@ -1513,8 +1584,13 @@
+ void drm_sched_wqueue_stop(struct drm_gpu_scheduler *sched)
+ {
+ 	WRITE_ONCE(sched->pause_submit, true);
+-	cancel_work_sync(&sched->work_run_job);
+-	cancel_work_sync(&sched->work_free_job);
++	if (sched->submit_worker) {
++		kthread_cancel_work_sync(&sched->kwork_run_job);
++		kthread_cancel_work_sync(&sched->kwork_free_job);
++	} else {
++		cancel_work_sync(&sched->work_run_job);
++		cancel_work_sync(&sched->work_free_job);
++	}
+ }
+ EXPORT_SYMBOL(drm_sched_wqueue_stop);
+ 
+@@ -1530,8 +1606,13 @@
+ void drm_sched_wqueue_start(struct drm_gpu_scheduler *sched)
+ {
+ 	WRITE_ONCE(sched->pause_submit, false);
+-	queue_work(sched->submit_wq, &sched->work_run_job);
+-	queue_work(sched->submit_wq, &sched->work_free_job);
++	if (sched->submit_worker) {
++		kthread_queue_work(sched->submit_worker, &sched->kwork_run_job);
++		kthread_queue_work(sched->submit_worker, &sched->kwork_free_job);
++	} else {
++		queue_work(sched->submit_wq, &sched->work_run_job);
++		queue_work(sched->submit_wq, &sched->work_free_job);
++	}
+ }
+ EXPORT_SYMBOL(drm_sched_wqueue_start);
+ 
