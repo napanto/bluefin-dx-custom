@@ -51,10 +51,13 @@ test -f "${MODDIR}/scheduler/gpu-sched.ko.xz"  || { echo "FATAL: stock gpu-sched
 test -f "${MODDIR}/amd/amdgpu/amdgpu.ko.xz"    || { echo "FATAL: stock amdgpu.ko.xz missing"; exit 1; }
 
 # --- upstream mainline version -> kernel.org tarball -------------------------
-# rpm %{VERSION} of the installed kernel is the mainline base (e.g. 7.1.3). The
-# kernel.org tarball for an x.y.0 release drops the trailing .0 (linux-7.1.tar.xz).
-UVER="$(rpm -q --qf '%{VERSION}\n' kernel-rt-core kernel-core 2>/dev/null | grep -vi '^package ' | head -1)"
-[ -n "${UVER}" ] || { echo "FATAL: cannot derive upstream kernel version"; exit 1; }
+# The mainline base is the VERSION component of the uname id (the part before the
+# first '-'): 7.1.4-301.vanilla.fc44.x86_64+rt -> 7.1.4. Derived from KVER (not an
+# `rpm -q` pipeline, which exits non-zero for the not-installed sibling package
+# and, under `set -o pipefail`, would kill the script on the assignment).
+# The kernel.org tarball for an x.y.0 release drops the trailing .0 (linux-7.1.tar.xz).
+UVER="${KVER%%-*}"
+[ -n "${UVER}" ] || { echo "FATAL: cannot derive upstream kernel version from '${KVER}'"; exit 1; }
 MAJ="${UVER%%.*}"
 case "${UVER}" in
     *.0) TARV="${UVER%.0}" ;;
