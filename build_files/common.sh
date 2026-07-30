@@ -39,26 +39,54 @@ dnf -y copr enable acshk/acsccid
 dnf -y install --setopt=install_weak_deps=False pcsc-lite-acsccid
 dnf -y copr disable acshk/acsccid
 
-# pcsc-lite-acsccid ships 92_pcscd_acsccid.rules, which chowns the CCID device
-# nodes to GROUP="pcscd". pcsc-lite only ever creates that group from an rpm
-# scriptlet, and a scriptlet-created group does NOT survive into a deployed
-# ostree /etc (the 3-way /etc merge carries the previous deployment's group
-# file), so on the running system the group is simply absent: udev logs
-#   /usr/lib/udev/rules.d/92_pcscd_acsccid.rules:N Unknown group 'pcscd', ignoring
-# 14x per boot and silently drops every GROUP= assignment. Declare it through
-# sysusers.d instead -- systemd-sysusers runs on each boot, so the group exists
-# on any deployment, old or new. pcscd itself runs as root (no User= in
-# pcscd.service), so this only restores the intended group ownership of the
-# device nodes; it is not what makes the reader work. The CIE ACR122U path is
-# unaffected either way -- 99-cie-acr122u.rules grants access via TAG+="uaccess".
-install -D -m0644 /dev/stdin /usr/lib/sysusers.d/pcscd.conf <<'EOF'
-# Group referenced by pcsc-lite's udev rules; see build_files/common.sh.
+# --- udev GROUP= targets that nothing creates persistently ------------------
+# Several shipped udev rules chown device nodes to a GROUP= that only ever gets
+# created by an rpm scriptlet -- and a scriptlet-created group does NOT survive
+# into a deployed ostree /etc, because the 3-way /etc merge carries the previous
+# deployment's group file forward. On the running system the groups are simply
+# absent, so udev logs 122 "Unknown group 'X', ignoring" warnings per boot and
+# silently drops every GROUP= assignment on those rules:
+#
+#   plugdev         107x  70-u2f.rules (harmless there -- every line also has
+#                         TAG+="uaccess", so U2F/YubiKey worked regardless) and
+#                         50-zsa.rules, which has SIX GROUP= lines and NO
+#                         uaccess fallback -> flashing a ZSA keyboard silently
+#                         required root.
+#   pcscd            14x  92_pcscd_acsccid.rules from pcsc-lite-acsccid. pcscd
+#                         runs as root (no User= in pcscd.service), so this one
+#                         is device-node ownership only. The CIE ACR122U path
+#                         is unaffected either way -- 99-cie-acr122u.rules uses
+#                         TAG+="uaccess".
+#   nintendo_switch   1x  10-switch.rules, also no uaccess fallback.
+#
+# sysusers.d is the correct layer: systemd-sysusers runs on every boot, so the
+# groups appear on EXISTING deployments too, not just fresh installs. (Creating
+# them at build time instead would write the image's /etc and hit exactly the
+# merge problem described above.)
+install -D -m0644 /dev/stdin /usr/lib/sysusers.d/udev-rule-groups.conf <<'EOF'
+# Groups referenced by GROUP= in shipped udev rules; see build_files/common.sh.
+g plugdev -
 g pcscd -
+g nintendo_switch -
 EOF
-test -f /usr/lib/sysusers.d/pcscd.conf \
-    || { echo "FATAL: pcscd sysusers snippet not installed"; exit 1; }
-systemd-sysusers --dry-run /usr/lib/sysusers.d/pcscd.conf \
-    || { echo "FATAL: pcscd sysusers snippet is malformed"; exit 1; }
+systemd-sysusers --dry-run /usr/lib/sysusers.d/udev-rule-groups.conf \
+    || { echo "FATAL: udev-rule-groups sysusers snippet is malformed"; exit 1; }
+
+# Assert we did not miss one: every GROUP= referenced by the shipped rules must
+# either already exist in this image or be declared above. This is the general
+# guard -- it catches the next package that lands a rule naming a group nobody
+# creates, instead of us rediscovering it from journal spam months later.
+missing=""
+while read -r g; do
+    [ -n "${g}" ] || continue
+    if getent group "${g}" >/dev/null 2>&1; then continue; fi
+    if grep -qE "^g[[:space:]]+${g}([[:space:]]|\$)" /usr/lib/sysusers.d/*.conf; then continue; fi
+    missing="${missing} ${g}"
+done < <(grep -rhoE 'GROUP[+:]?="[^"]+"' /usr/lib/udev/rules.d/ 2>/dev/null \
+             | sed -E 's/.*="([^"]+)"/\1/' | sort -u)
+[ -z "${missing}" ] \
+    || { echo "FATAL: udev rules reference groups nothing creates:${missing}"; exit 1; }
+echo "udev GROUP= targets all resolvable"
 
 # --- Regular packages ------------------------------------------------------
 dnf -y install --setopt=install_weak_deps=False \
