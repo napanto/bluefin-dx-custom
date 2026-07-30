@@ -91,35 +91,43 @@ jobs:
       # 2026-07-17 while :lts/:10 were amd64). Resolve, at build time, the first
       # candidate tag that actually provides amd64, and pin its DIGEST so the
       # tag can't flip between resolve and build.
-      - name: Resolve base image (amd64)
-        id: base
+      # Emits the ORDERED list of amd64-providing candidates rather than just the
+      # first: arch alone turned out to be insufficient (see the rpmdb health
+      # probe further down), so the choice is finalised there. Kept skopeo-only
+      # and cheap -- it runs before the disk cleanup and before the crun pin, so
+      # it must not pull or execute anything.
+      - name: Resolve base image candidates (amd64)
+        id: basecand
         run: |
           set -euo pipefail
           repo="ghcr.io/projectbluefin/bluefin-lts"
+          cands=""
           for tag in stable lts 10; do
             ref="${repo}:${tag}"
-            raw="$(skopeo inspect --raw "docker://${ref}" 2>/dev/null)" || { echo "cannot inspect ${ref}; trying next"; continue; }
+            raw="$(skopeo inspect --raw "docker://${ref}" 2>/dev/null)" || { echo "cannot inspect ${ref}; skipping"; continue; }
             if jq -e '.manifests' <<<"${raw}" >/dev/null 2>&1; then
               digest="$(jq -r '[.manifests[] | select(.platform.architecture=="amd64")][0].digest // empty' <<<"${raw}")"
-              if [ -n "${digest}" ]; then
-                echo "base=${repo}@${digest}" >> "$GITHUB_OUTPUT"
-                echo "Resolved base: ${ref} (multi-arch) -> ${digest}"
-                exit 0
+              if [ -z "${digest}" ]; then
+                echo "Tag ${tag} is a manifest list without amd64 -- skipping"; continue
               fi
-              echo "Tag ${tag} is a manifest list without amd64 -- trying next"
+              echo "candidate: ${ref} (multi-arch) -> ${digest}"
             else
               arch="$(skopeo inspect --config "docker://${ref}" | jq -r '.architecture')"
-              if [ "${arch}" = "amd64" ]; then
-                digest="$(skopeo inspect "docker://${ref}" | jq -r '.Digest')"
-                echo "base=${repo}@${digest}" >> "$GITHUB_OUTPUT"
-                echo "Resolved base: ${ref} (single-arch amd64) -> ${digest}"
-                exit 0
+              if [ "${arch}" != "amd64" ]; then
+                echo "Tag ${tag} is single-arch ${arch}, not amd64 -- skipping"; continue
               fi
-              echo "Tag ${tag} is single-arch ${arch}, not amd64 -- trying next"
+              digest="$(skopeo inspect "docker://${ref}" | jq -r '.Digest')"
+              echo "candidate: ${ref} (single-arch amd64) -> ${digest}"
             fi
+            case " ${cands} " in
+              *" ${repo}@${digest} "*) echo "  (same digest as an earlier tag -- skipping)"; continue ;;
+            esac
+            cands="${cands}${cands:+ }${repo}@${digest}"
           done
-          echo "FATAL: no amd64 bluefin-lts base among tags: stable lts 10"
-          exit 1
+          [ -n "${cands}" ] \
+            || { echo "FATAL: no amd64 bluefin-lts base among tags: stable lts 10"; exit 1; }
+          echo "candidates=${cands}" >> "$GITHUB_OUTPUT"
+          echo "Ordered candidates: ${cands}"
 
       # Free up disk on the runner -- bootc base images are large.
       - name: Maximize build space
@@ -162,6 +170,52 @@ jobs:
           # Fail here, not 20 minutes into the build, if the override didn't take.
           podman info --format '{{.Host.OCIRuntime.Path}}' | grep -qF "${dest}"
       # WORKAROUND-END: runner-crun-ociversion
+
+      # WORKAROUND-BEGIN: base-rpmdb-corruption
+      # 2026-07-30: upstream published :stable (ea7807bf) with a CORRUPT rpm
+      # sqlite database. Every dnf call in kernel.sh failed with 11586 lines of
+      # "database disk image is malformed" -> "transaction check vs depsolve" ->
+      # "FATAL: el10 kernel install failed", taking the entire matrix red on BOTH
+      # runner images for two consecutive builds. The resolver above only ever
+      # validated ARCHITECTURE, so a tag whose *contents* are broken still wins
+      # and the :lts / :10 fallbacks are never reached.
+      #
+      # So: probe candidates in order and take the first whose rpmdb actually
+      # answers a query. This has to be its own step, after the crun pin (it
+      # executes a container) and after the disk cleanup (it pulls multi-GB
+      # images) -- which is exactly why the arch resolution above stays
+      # skopeo-only. Cost in the normal case is nil: the winning candidate is
+      # the base the build was going to pull anyway.
+      # Remove once upstream stops shipping broken rpmdbs -- but note this guard
+      # is cheap and catches a whole class of bad bases, so it is worth keeping.
+      - name: Select base with a healthy rpmdb
+        id: base
+        run: |
+          set -uo pipefail
+          for ref in ${{ steps.basecand.outputs.candidates }}; do
+            echo "--- probing ${ref}"
+            if ! podman pull -q "${ref}" >/dev/null 2>&1; then
+              echo "    pull failed -- next candidate"; continue
+            fi
+            err=""
+            n="$(podman run --rm --entrypoint="" "${ref}" rpm -qa 2>/tmp/rpmdb.err | wc -l)" || err="rpm-exited-nonzero"
+            n="${n:-0}"
+            if grep -qiE 'malformed|corrupt|database.*locked|^error:' /tmp/rpmdb.err 2>/dev/null; then
+              err="rpmdb-errors"
+            fi
+            if [ -z "${err}" ] && [ "${n}" -gt 100 ]; then
+              echo "    healthy: rpmdb answered with ${n} packages"
+              echo "base=${ref}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "    UNHEALTHY (${err:-only ${n} packages returned}); first errors:"
+            head -3 /tmp/rpmdb.err 2>/dev/null || true
+            # Reclaim the disk before trying the next multi-GB candidate.
+            podman rmi -f "${ref}" >/dev/null 2>&1 || true
+          done
+          echo "FATAL: no bluefin-lts candidate has a usable rpmdb"
+          exit 1
+      # WORKAROUND-END: base-rpmdb-corruption
 
       # Build with podman/buildah. Tag with both the stable tag and a
       # date-stamped tag so you can roll back to a known-good build.
