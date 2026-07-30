@@ -51,7 +51,7 @@ jobs:
       run_ids: ${{ steps.scan.outputs.run_ids }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Marker-driven, generic detection with a 2-consecutive-build anti-flap
       # guard. The logic lives in a script so it is bash -n / shellcheck clean and
@@ -85,7 +85,7 @@ jobs:
       contents: write # commit the removal straight to the default branch
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
