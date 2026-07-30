@@ -131,6 +131,38 @@ jobs:
           echo "registry=${IMAGE_REGISTRY,,}" >> "$GITHUB_OUTPUT"
           echo "image=${IMAGE_NAME,,}"        >> "$GITHUB_OUTPUT"
 
+      # WORKAROUND-BEGIN: runner-crun-ociversion
+      # ubuntu-24.04 runner image 20260726 bumped Podman 4.9.3 -> 5.8.4 but left
+      # /usr/bin/crun at Ubuntu noble's 1.14.x, whose OCI spec support predates the
+      # ociVersion podman 5.8 now emits. Every RUN instruction then dies instantly:
+      #   error running container: from /usr/bin/crun creating container for
+      #   [/bin/sh -c ...]: unknown version specified
+      # Seen live 2026-07-30: of the five matrix jobs, the ONLY one scheduled onto
+      # 20260726 failed at STEP 4/27 while the four on 20260720 built clean -- a
+      # rollout lottery that turns into an every-variant hard failure once the new
+      # image is fully deployed. No upstream runner-images issue exists yet.
+      #
+      # Pin crun's own static build and point podman at it via containers.conf, so
+      # it covers EVERY podman call (this build AND the `podman run` in Verify) and
+      # the build stops depending on which runner image we happen to land on.
+      # Delete once the runner image ships a crun matching its podman.
+      - name: Pin OCI runtime (crun)
+        env:
+          CRUN_VERSION: "1.28"
+        run: |
+          set -euxo pipefail
+          dest="${RUNNER_TEMP}/crun/crun"
+          mkdir -p "${RUNNER_TEMP}/crun" "${HOME}/.config/containers"
+          curl -fL --retry 3 --retry-delay 2 -o "${dest}" \
+            "https://github.com/containers/crun/releases/download/${CRUN_VERSION}/crun-${CRUN_VERSION}-linux-amd64"
+          chmod +x "${dest}"
+          "${dest}" --version
+          printf '[engine]\nruntime = "crun"\n\n[engine.runtimes]\ncrun = ["%s"]\n' \
+            "${dest}" > "${HOME}/.config/containers/containers.conf"
+          # Fail here, not 20 minutes into the build, if the override didn't take.
+          podman info --format '{{.Host.OCIRuntime.Path}}' | grep -qF "${dest}"
+      # WORKAROUND-END: runner-crun-ociversion
+
       # Build with podman/buildah. Tag with both the stable tag and a
       # date-stamped tag so you can roll back to a known-good build.
       - name: Build image
