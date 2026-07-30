@@ -220,12 +220,12 @@ jobs:
               echo "base=${ref}" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            res="$(python3 -c "import sqlite3
-try:
-    c = sqlite3.connect('file:/tmp/rpmdb.sqlite?mode=ro', uri=True)
-    print(c.execute('PRAGMA integrity_check').fetchone()[0])
-except Exception as e:
-    print(f'{type(e).__name__}: {e}')" 2>&1)"
+            # Kept to ONE line on purpose: inside a YAML block scalar, a
+            # continuation line at column 0 (as a readable multi-line -c body or
+            # a heredoc needs) is less indented than the block and silently ends
+            # it, which is an unparseable workflow rather than a build error.
+            # On corruption python raises, so tail -1 yields the exception text.
+            res="$(python3 -c "import sqlite3; print(sqlite3.connect('file:/tmp/rpmdb.sqlite?mode=ro', uri=True).execute('PRAGMA integrity_check').fetchone()[0])" 2>&1 | tail -1)"
             if [ "${res}" = "ok" ]; then
               echo "    healthy: PRAGMA integrity_check = ok"
               echo "base=${ref}" >> "$GITHUB_OUTPUT"
