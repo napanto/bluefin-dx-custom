@@ -197,23 +197,46 @@ jobs:
             if ! podman pull -q "${ref}" >/dev/null 2>&1; then
               echo "    pull failed -- next candidate"; continue
             fi
-            err=""
-            n="$(podman run --rm --entrypoint="" "${ref}" rpm -qa 2>/tmp/rpmdb.err | wc -l)" || err="rpm-exited-nonzero"
-            n="${n:-0}"
-            if grep -qiE 'malformed|corrupt|database.*locked|^error:' /tmp/rpmdb.err 2>/dev/null; then
-              err="rpmdb-errors"
+            # Copy the rpmdb OUT and check it here. Two reasons: the runner is
+            # guaranteed to have python3+sqlite3 (the base image is not), and
+            # PRAGMA integrity_check is sqlite's own corruption test -- "database
+            # disk image is malformed" IS SQLITE_CORRUPT, so this tests exactly
+            # the failure. Do NOT go back to `rpm -qa`: the corrupt ea7807bf
+            # answered it with all 1494 packages and still could not depsolve,
+            # because reading the Packages table succeeds while the Providename
+            # / Basenames indexes and every write are the parts that are broken.
+            rm -f /tmp/rpmdb.sqlite
+            cid="$(podman create --entrypoint="" "${ref}" true 2>/dev/null)" || cid=""
+            if [ -n "${cid}" ]; then
+              for p in /usr/lib/sysimage/rpm/rpmdb.sqlite /var/lib/rpm/rpmdb.sqlite; do
+                podman cp "${cid}:${p}" /tmp/rpmdb.sqlite 2>/dev/null && break
+              done
+              podman rm -f "${cid}" >/dev/null 2>&1 || true
             fi
-            if [ -z "${err}" ] && [ "${n}" -gt 100 ]; then
-              echo "    healthy: rpmdb answered with ${n} packages"
+            if [ ! -s /tmp/rpmdb.sqlite ]; then
+              # Layout changed or not an sqlite rpmdb -- do not hard-fail the
+              # build over an unverifiable base; say so loudly and take it.
+              echo "    WARNING: no sqlite rpmdb found at the known paths; accepting unverified"
               echo "base=${ref}" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "    UNHEALTHY (${err:-only ${n} packages returned}); first errors:"
-            head -3 /tmp/rpmdb.err 2>/dev/null || true
+            res="$(python3 -c "import sqlite3
+try:
+    c = sqlite3.connect('file:/tmp/rpmdb.sqlite?mode=ro', uri=True)
+    print(c.execute('PRAGMA integrity_check').fetchone()[0])
+except Exception as e:
+    print(f'{type(e).__name__}: {e}')" 2>&1)"
+            if [ "${res}" = "ok" ]; then
+              echo "    healthy: PRAGMA integrity_check = ok"
+              echo "base=${ref}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "    REJECTED -- rpmdb integrity_check failed:"
+            printf '%s\n' "${res}" | head -3
             # Reclaim the disk before trying the next multi-GB candidate.
             podman rmi -f "${ref}" >/dev/null 2>&1 || true
           done
-          echo "FATAL: no bluefin-lts candidate has a usable rpmdb"
+          echo "FATAL: no bluefin-lts candidate has an intact rpmdb"
           exit 1
       # WORKAROUND-END: base-rpmdb-corruption
 
