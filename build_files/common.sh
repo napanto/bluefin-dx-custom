@@ -39,6 +39,27 @@ dnf -y copr enable acshk/acsccid
 dnf -y install --setopt=install_weak_deps=False pcsc-lite-acsccid
 dnf -y copr disable acshk/acsccid
 
+# pcsc-lite-acsccid ships 92_pcscd_acsccid.rules, which chowns the CCID device
+# nodes to GROUP="pcscd". pcsc-lite only ever creates that group from an rpm
+# scriptlet, and a scriptlet-created group does NOT survive into a deployed
+# ostree /etc (the 3-way /etc merge carries the previous deployment's group
+# file), so on the running system the group is simply absent: udev logs
+#   /usr/lib/udev/rules.d/92_pcscd_acsccid.rules:N Unknown group 'pcscd', ignoring
+# 14x per boot and silently drops every GROUP= assignment. Declare it through
+# sysusers.d instead -- systemd-sysusers runs on each boot, so the group exists
+# on any deployment, old or new. pcscd itself runs as root (no User= in
+# pcscd.service), so this only restores the intended group ownership of the
+# device nodes; it is not what makes the reader work. The CIE ACR122U path is
+# unaffected either way -- 99-cie-acr122u.rules grants access via TAG+="uaccess".
+install -D -m0644 /dev/stdin /usr/lib/sysusers.d/pcscd.conf <<'EOF'
+# Group referenced by pcsc-lite's udev rules; see build_files/common.sh.
+g pcscd -
+EOF
+test -f /usr/lib/sysusers.d/pcscd.conf \
+    || { echo "FATAL: pcscd sysusers snippet not installed"; exit 1; }
+systemd-sysusers --dry-run /usr/lib/sysusers.d/pcscd.conf \
+    || { echo "FATAL: pcscd sysusers snippet is malformed"; exit 1; }
+
 # --- Regular packages ------------------------------------------------------
 dnf -y install --setopt=install_weak_deps=False \
     pam-u2f \
@@ -237,6 +258,37 @@ echo "ntsync-autoload installed (inert on kernels < 6.14: el<N> 6.12 stock/rt)"
 # here; just assert it landed.
 test -f /usr/lib/udev/rules.d/99-cie-acr122u.rules \
     || { echo "FATAL: 99-cie-acr122u.rules not present (Containerfile COPY missing)"; exit 1; }
+
+# ===========================================================================
+# ### POLKIT: drop the legacy .pkla compat shim
+# ===========================================================================
+# polkit-pkla-compat exists solely to evaluate legacy .pkla files under
+# /etc/polkit-1 and /var/lib/polkit-1. This image ships none, and no package
+# depends on it (`rpm -q --whatrequires` is empty). What it DOES do is run
+# pkla-check-authorization on every admin-rule evaluation, which resolves the
+# caller's uid to a name -- and gdm-greeter is a systemd DynamicUser with no
+# passwd entry, so each check fails:
+#   pkla-check-authorization: Invalid user `60578': No UNIX user with name 60578
+# That is 83 error-level journal lines on a normal boot (270 on a slow one),
+# and it is the single largest source of errors in the log.
+#
+# Dropping the shim removes the noise without changing authorization: modern JS
+# rules in /usr/share/polkit-1/rules.d and /etc/polkit-1/rules.d are evaluated
+# by polkitd itself. Guarded, because the day something DOES ship a .pkla the
+# right move is to keep the shim rather than silently ignore that policy.
+if find /etc/polkit-1 /var/lib/polkit-1 -name '*.pkla' 2>/dev/null | grep -q .; then
+    echo "WARNING: .pkla files present -- keeping polkit-pkla-compat:"
+    find /etc/polkit-1 /var/lib/polkit-1 -name '*.pkla' 2>/dev/null
+elif rpm -q polkit-pkla-compat >/dev/null 2>&1; then
+    dnf -y remove polkit-pkla-compat
+    rpm -q polkit >/dev/null 2>&1 \
+        || { echo "FATAL: removing polkit-pkla-compat also removed polkit"; exit 1; }
+    test -x /usr/bin/pkexec \
+        || { echo "FATAL: pkexec gone after removing polkit-pkla-compat"; exit 1; }
+    echo "polkit-pkla-compat removed (no .pkla files in this image)"
+else
+    echo "polkit-pkla-compat not installed; nothing to do"
+fi
 
 
 
