@@ -113,6 +113,18 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/schedtoold.sh
 
 # ============================================================================
+# STEP 2c: HPLIP PLUG-IN -- install HP's proprietary SANE scan backends so the
+# `hpaio` backend works for plugin-gated devices (the Color LaserJet M181fw).
+# Without it hpaio dies in plug-in init with a misleading "Error during device
+# I/O" before ever contacting the printer. Kernel-independent, so it runs for
+# every variant; placed after common.sh purely to keep the userspace steps
+# together. sane-airscan (in the base) remains the primary scan path -- this
+# only adds Lineart + the 100dpi step. See the script header for the full why.
+# ============================================================================
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/hplip-plugin.sh
+
+# ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.
 # (hwe/vanilla*: swap llvm-libs to fc<latest> LAST -- after bcc dragged in el<N>
 #  llvm -- so the Fedora perf links its LLVM symbol set and actually runs. No-op
