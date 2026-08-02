@@ -5,7 +5,8 @@
 #
 # Contains, verbatim in behavior from the original single-image Containerfile:
 #   * ### PACKAGES        -- smartcard driver (COPR), U2F PAM, wheel tools, the
-#                            profiling/observability suite, wireshark.
+#                            profiling/observability suite, wireshark, fuse2
+#                            (fusermount, for libfuse2-linked AppImages).
 #   * ### REALTIME TOOLS  -- realtime-setup, tuna, tuned-profiles-realtime in
 #                            EVERY tag (realtime-setup comes from the CentOS RT repo).
 #   * ### EXTRA TOOLS     -- nicstat/tiptop pulled from Fedora 43 (not in el10/EPEL10).
@@ -89,7 +90,14 @@ done < <(grep -rhoE 'GROUP[+:]?="[^"]+"' /usr/lib/udev/rules.d/ 2>/dev/null \
 echo "udev GROUP= targets all resolvable"
 
 # --- Regular packages ------------------------------------------------------
+# fuse (2.x) ships the setuid /usr/bin/fusermount. The base carries only fuse3
+# (fusermount3) plus the fuse-libs runtime, but type-2 AppImages built with the
+# old AppImageKit runtime link libfuse2 and exec "fusermount" by name -- without
+# it every such AppImage (Tuta Mail, Chataigne, ...) dies with "fuse: failed to
+# exec fusermount: No such file or directory / Cannot mount AppImage". It
+# coexists with fuse3; both fusermount and fusermount3 are installed.
 dnf -y install --setopt=install_weak_deps=False \
+    fuse \
     pam-u2f \
     linuxconsoletools \
     sysprof \
@@ -102,6 +110,11 @@ dnf -y install --setopt=install_weak_deps=False \
     iproute \
     util-linux \
     wireshark
+
+# fuse2 is the whole point of the AppImage fix -- fail loudly if a future base
+# starts obsoleting it in favor of fuse3 instead of silently shipping without.
+[ -u /usr/bin/fusermount ] \
+    || { echo "FATAL: /usr/bin/fusermount missing or not setuid after installing fuse"; exit 1; }
 
 # ===========================================================================
 # ### VR / XR (HP Reverb G2 + Monado runtime deps)
