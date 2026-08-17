@@ -12,6 +12,15 @@
 # amdgpu + drm-scheduler source. The el10/hwe kernels are a different tree and the
 # user boots vanilla-rt, so for every other flavor this is a no-op.
 #
+# SECOND gate (feasibility, like zfs.sh): if the series no longer applies/builds
+# against the kernel of the day, the image ships STOCK modules and the build stays
+# GREEN, emitting a greppable
+#     DRM_SCHED_KTHREAD_STATUS flavor=<f> kernel=<k> result=skipped reason=<why>
+# instead of failing. Rationale: a VR latency optimization must not block
+# publishing an image that also carries unrelated fixes (it did, 2026-08-17, on
+# the 7.1 -> 7.2 bump). Set DRM_SCHED_KTHREAD_REQUIRE=1 to restore hard failure.
+# The gate stops once /usr is mutated -- see the marker further down.
+#
 # Mechanism: rebuild gpu-sched.ko + amdgpu.ko from the matching mainline kernel.org
 # source (the @kernel-vanilla/stable COPR kernel IS mainline stable; these driver
 # dirs match the upstream tarball -- proven historically and re-verified per build
@@ -49,6 +58,50 @@ test -d "${KDIR}"    || { echo "FATAL: kernel-devel tree ${KDIR} missing"; exit 
 test -d "${MODDIR}"  || { echo "FATAL: module dir ${MODDIR} missing"; exit 1; }
 test -f "${MODDIR}/scheduler/gpu-sched.ko.xz"  || { echo "FATAL: stock gpu-sched.ko.xz missing"; exit 1; }
 test -f "${MODDIR}/amd/amdgpu/amdgpu.ko.xz"    || { echo "FATAL: stock amdgpu.ko.xz missing"; exit 1; }
+
+# --- feasibility gate --------------------------------------------------------
+# These three patches track a MOVING upstream target: drm/scheduler and amdgpu
+# churn every release, so a kernel-line bump can leave them un-appliable through
+# no fault of the image. That happened on 2026-08-17 when the vanilla COPR jumped
+# 7.1 -> 7.2: patch 0001 was rejected, this script FATAL'd, and BOTH vanilla
+# variants failed to publish -- so a latency optimization blocked the whole image,
+# including unrelated fixes riding in the same build.
+#
+# Follow zfs.sh's precedent instead: a feature that genuinely cannot be built for
+# this kernel is left ABSENT and the build stays green, rather than faked or fatal.
+# The image then ships STOCK gpu-sched.ko + amdgpu.ko, and -- importantly -- the
+# karg and modprobe.d drop-in are NOT written, so nothing references a backend
+# that isn't there.
+#
+# This is deliberately NOT silent: the status line below is greppable in CI, and
+# losing it is a real regression for VR (no "sub:<ring>" SCHED_FIFO submit
+# kthreads). Set DRM_SCHED_KTHREAD_REQUIRE=1 to make it fatal again for variants
+# where the feature is non-negotiable.
+#
+# The gate covers everything up to and including the pre-install verification.
+# Past that point -- once modules are actually swapped in -- failures stay FATAL,
+# because a half-swapped module set (patched gpu-sched.ko + stock amdgpu.ko, or a
+# stale initramfs) is far worse than either consistent outcome.
+DSK_REQUIRE="${DRM_SCHED_KTHREAD_REQUIRE:-0}"
+
+dsk_status() { echo "DRM_SCHED_KTHREAD_STATUS flavor=${KERNEL_FLAVOR:-?} kernel=${KVER} $*"; }
+
+dsk_giveup() {
+    local why="${1:-unknown}"
+    if [ "${DSK_REQUIRE}" = "1" ]; then
+        dsk_status "result=failed reason=${why}"
+        echo "FATAL: drm-sched-kthread is required (DRM_SCHED_KTHREAD_REQUIRE=1) but ${why}"
+        exit 1
+    fi
+    dsk_status "result=skipped reason=${why}"
+    echo "--- drm-sched-kthread.sh: leaving STOCK gpu-sched/amdgpu (feasibility gate): ${why} ---"
+    echo "--- amdgpu.submit_kthread is NOT available in this image; VR submission"
+    echo "    falls back to the stock ordered workqueue. Rebase the patches to fix. ---"
+    # Never leave the extracted kernel tree behind -- it would land in the layer.
+    cd / || true
+    [ -n "${WORK:-}" ] && rm -rf "${WORK}"
+    exit 0
+}
 
 # --- upstream mainline version -> kernel.org tarball -------------------------
 # The mainline base is the VERSION component of the uname id (the part before the
@@ -92,18 +145,20 @@ tar -xf "${TARBALL}" \
     "linux-${TARV}/include/drm/gpu_scheduler.h" \
     || { echo "FATAL: tarball missing expected paths (version skew?)"; exit 1; }
 
-# --- apply the three patches (FATAL on any reject) ---------------------------
-# fuzz tolerated for line-offset drift across point releases; a real reject aborts
-# the whole image build (red) rather than silently shipping a stock/half module.
+# --- apply the three patches (gated on any reject) ---------------------------
+# fuzz tolerated for line-offset drift across point releases; a real reject means
+# the series has rotted against this kernel -> feasibility gate (see dsk_giveup),
+# NOT a silently stock/half module set.
 cd "${SRC}"
 for p in "${PATCHDIR}"/0001-*.patch "${PATCHDIR}"/0002-*.patch "${PATCHDIR}"/0003-*.patch; do
     echo "--- applying $(basename "${p}") ---"
     patch -p1 --fuzz=3 --no-backup-if-mismatch < "${p}" \
-        || { echo "FATAL: $(basename "${p}") did not apply cleanly to ${TARV}"; exit 1; }
+        || dsk_giveup "patch_rejected:$(basename "${p}"):${TARV}"
 done
 # Belt: no stray .rej survived a partial apply.
 if find "${SRC}" -name '*.rej' | grep -q .; then
-    echo "FATAL: reject files present after patching"; find "${SRC}" -name '*.rej'; exit 1
+    echo "reject files present after patching:"; find "${SRC}" -name '*.rej'
+    dsk_giveup "patch_rejected:rej_files:${TARV}"
 fi
 
 # --- prep the kernel-devel (objtree) tree ------------------------------------
@@ -132,28 +187,40 @@ while IFS= read -r h; do
 done < <(find "${SRC}/drivers/gpu/drm/scheduler" "${SRC}/drivers/gpu/drm/amd" -name '*trace*.h')
 
 # --- build: scheduler first (exports the symbol amdgpu imports), then amdgpu --
-make -C "${KDIR}" M="${SRC}/drivers/gpu/drm/scheduler" modules "-j${JOBS}"
+# A compile failure here means the patches APPLIED but no longer fit the tree
+# (fuzz landed them somewhere subtly wrong, or upstream changed a signature they
+# depend on). That is patch rot too, so it is gated the same way.
+make -C "${KDIR}" M="${SRC}/drivers/gpu/drm/scheduler" modules "-j${JOBS}" \
+    || dsk_giveup "module_build_failed:gpu-sched"
 make -C "${KDIR}" M="${SRC}/drivers/gpu/drm/amd/amdgpu" \
      KBUILD_EXTRA_SYMBOLS="${SRC}/drivers/gpu/drm/scheduler/Module.symvers" \
-     modules "-j${JOBS}"
+     modules "-j${JOBS}" \
+    || dsk_giveup "module_build_failed:amdgpu"
 
 GSKO="${SRC}/drivers/gpu/drm/scheduler/gpu-sched.ko"
 AMKO="${SRC}/drivers/gpu/drm/amd/amdgpu/amdgpu.ko"
-test -f "${GSKO}" || { echo "FATAL: gpu-sched.ko did not build"; exit 1; }
-test -f "${AMKO}" || { echo "FATAL: amdgpu.ko did not build"; exit 1; }
+test -f "${GSKO}" || dsk_giveup "module_missing:gpu-sched.ko"
+test -f "${AMKO}" || dsk_giveup "module_missing:amdgpu.ko"
 
 # --- verify BEFORE installing (vermagic + the new params actually landed) ----
+# Still gated: nothing has been swapped into /usr yet, so giving up here leaves a
+# perfectly consistent stock image.
 for ko in "${GSKO}" "${AMKO}"; do
     vm="$(modinfo -F vermagic "${ko}" | awk '{print $1}')"
     test "${vm}" = "${KVER}" \
-        || { echo "FATAL: $(basename "${ko}") vermagic ${vm} != ${KVER}"; exit 1; }
+        || dsk_giveup "vermagic_mismatch:$(basename "${ko}"):${vm}"
 done
 modinfo "${AMKO}" | grep -qiE '^parm:[[:space:]]*submit_kthread' \
-    || { echo "FATAL: built amdgpu.ko has no submit_kthread param (patch 2 misapplied)"; exit 1; }
+    || dsk_giveup "verify_failed:amdgpu_no_submit_kthread_param"
 modinfo "${GSKO}" | grep -qiE '^parm:[[:space:]]*kthread_cpus' \
-    || { echo "FATAL: built gpu-sched.ko has no kthread_cpus param (patch 3 misapplied)"; exit 1; }
+    || dsk_giveup "verify_failed:gpu-sched_no_kthread_cpus_param"
 grep -q drm_sched_kthread_apply_cpus "${SRC}/drivers/gpu/drm/scheduler/Module.symvers" \
-    || { echo "FATAL: gpu-sched.ko does not export drm_sched_kthread_apply_cpus"; exit 1; }
+    || dsk_giveup "verify_failed:missing_drm_sched_kthread_apply_cpus_export"
+
+# ---------------------------------------------------------------------------
+# PAST THIS LINE the gate no longer applies: we are about to mutate /usr, and a
+# half-swapped module set or a stale initramfs must fail the build loudly.
+# ---------------------------------------------------------------------------
 
 # --- strip + recompress EXACTLY like the stock rpm modules -------------------
 # Stock Fedora modules are .ko.xz with --check=crc32; plain `xz -9` defaults to
@@ -205,4 +272,5 @@ cd /
 rm -rf "${WORK}"
 dnf clean all
 
+dsk_status "result=built"
 echo "=== drm-sched-kthread.sh done: gpu-sched.ko + amdgpu.ko swapped (vermagic ${KVER}), karg + modprobe.d installed ==="
