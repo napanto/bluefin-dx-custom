@@ -19,6 +19,12 @@
 # llvm-libs must come from the SAME Fedora release, so kernel_post pulls the
 # llvm-libs from fc<latest>, matching the kernel kernel.sh installed.
 #
+# libLLVM is not the only gap: the Fedora perf is force-installed with --nodeps,
+# so its shared-library closure is never checked at install time and it grows new
+# deps as the kernel line moves. resolve_perf_libs() below derives whatever ldd
+# cannot resolve and satisfies it (el<N> package first, fc<rel> only as a
+# fallback) instead of hardcoding one library at a time.
+#
 # stock/rt-el10 use the el<N> perf, which links the el<N> llvm already present
 # -- no swap, just a perf-runs sanity check.
 
@@ -67,6 +73,62 @@ case "${FLAVOR}" in
             *.fc${FREL}) : ;;
             *) echo "FATAL: llvm-libs is ${L}, expected an fc${FREL} build after swap"; exit 1 ;;
         esac
+
+        # The Fedora perf is installed with `rpm -Uvh --nodeps --force` (kernel.sh
+        # has to: its NEVRA deps are unsatisfiable on el<N>), so NOTHING checks its
+        # shared-library closure at install time -- a missing .so only shows up when
+        # perf is executed. The llvm swap above covers libLLVM, but perf keeps
+        # growing OTHER deps as the kernel line moves: 7.2.0-359.vanilla.fc44 added
+        # libbabeltrace2-ctf-writer.so.0 (CTF trace output), which el<N> packages
+        # NOWHERE -- not baseos, appstream, crb or EPEL -- and the build died at the
+        # `perf --version` guard below (2026-08-17, :lts-vanilla*).
+        #
+        # Rather than hardcode babeltrace2 and rediscover the next one the same way,
+        # DERIVE the gap: ask ldd what perf cannot resolve, and satisfy each soname,
+        # preferring an el<N> package when one provides it and falling back to the
+        # SAME Fedora release perf itself came from. Pulling from fc${FREL} is only
+        # ever a last resort, so we never shadow an el<N> library that already exists.
+        # Loops because a pulled library can itself introduce a new unresolved soname.
+        resolve_perf_libs() {
+            local round=0 so pkg
+            local -a sonames
+            while [ "${round}" -lt 5 ]; do
+                mapfile -t sonames < <(ldd /usr/bin/perf 2>/dev/null \
+                    | awk '/not found/ {print $1}' | sort -u)
+                if [ "${#sonames[@]}" -eq 0 ]; then
+                    echo "perf: shared-library closure complete"
+                    return 0
+                fi
+                echo "perf: unresolved sonames: ${sonames[*]}"
+                for so in "${sonames[@]}"; do
+                    # 1) an el<N> package providing it is always preferred.
+                    pkg="$(dnf repoquery -q --qf '%{name}' \
+                             --whatprovides "${so}()(64bit)" 2>/dev/null | sort -u | head -1)"
+                    if [ -n "${pkg}" ]; then
+                        echo "perf: ${so} -> el package ${pkg}"
+                        dnf -y install --setopt=install_weak_deps=False "${pkg}" \
+                            || { echo "FATAL: cannot install ${pkg} (provides ${so}, needed by perf)"; exit 1; }
+                        continue
+                    fi
+                    # 2) fall back to fc${FREL}, the release perf was built for.
+                    pkg="$(dnf repoquery -q --qf '%{name}' --nogpgcheck \
+                             --disablerepo='*' --enablerepo='flvmfix*' \
+                             --whatprovides "${so}()(64bit)" 2>/dev/null | sort -u | head -1)"
+                    [ -n "${pkg}" ] \
+                        || { echo "FATAL: neither el<N> nor fc${FREL} provides ${so}, which perf needs"; exit 1; }
+                    echo "perf: ${so} -> fc${FREL} package ${pkg}"
+                    dnf download -y --nogpgcheck --arch="${ARCH},noarch" \
+                        --disablerepo='*' --enablerepo='flvmfix*' "${pkg}" \
+                        || { echo "FATAL: cannot download fc${FREL} ${pkg} (provides ${so})"; exit 1; }
+                    dnf -y install --setopt=install_weak_deps=False ./"${pkg}"-*.rpm \
+                        || { echo "FATAL: cannot install fc${FREL} ${pkg} (provides ${so})"; exit 1; }
+                done
+                round=$((round + 1))
+            done
+            echo "FATAL: perf still has unresolved shared libraries after ${round} rounds"
+            exit 1
+        }
+        resolve_perf_libs
 
         # The whole point: perf must now actually RUN and report the kernel line.
         perf --version | grep -q "${PERF_V}" \
