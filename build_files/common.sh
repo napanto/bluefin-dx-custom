@@ -6,7 +6,9 @@
 # Contains, verbatim in behavior from the original single-image Containerfile:
 #   * ### PACKAGES        -- smartcard driver (COPR), U2F PAM, wheel tools, the
 #                            profiling/observability suite, wireshark, fuse2
-#                            (fusermount, for libfuse2-linked AppImages).
+#                            (fusermount, for libfuse2-linked AppImages) and
+#                            freerdp (the base ships only the libs -- this adds
+#                            the wlfreerdp/xfreerdp CLIENTS).
 #   * ### REALTIME TOOLS  -- realtime-setup, tuna, tuned-profiles-realtime in
 #                            EVERY tag (realtime-setup comes from the CentOS RT repo).
 #   * ### EXTRA TOOLS     -- nicstat/tiptop pulled from Fedora 43 (not in el10/EPEL10).
@@ -96,8 +98,37 @@ echo "udev GROUP= targets all resolvable"
 # it every such AppImage (Tuta Mail, Chataigne, ...) dies with "fuse: failed to
 # exec fusermount: No such file or directory / Cannot mount AppImage". It
 # coexists with fuse3; both fusermount and fusermount3 are installed.
+#
+# freerdp ships the RDP CLIENTS. The base pulls in freerdp-libs + libwinpr only
+# (as a dependency of gnome-remote-desktop), so there is no client binary at all
+# until this package is added. It provides:
+#     /usr/bin/wlfreerdp   NATIVE Wayland client  <- the one to use here
+#     /usr/bin/xfreerdp    X11 client (runs via XWayland)
+#     /usr/bin/winpr-hash, winpr-makecert
+#
+# NOTE for anyone looking for `sdl-freerdp`: it does NOT exist on el<N> and this
+# is deliberate upstream, not an oversight in this image. The CentOS/RHEL spec
+# gates the SDL client behind a RHEL check:
+#     %{!?rhel:%global _with_sdl_client 1}     # freerdp.spec, c10s
+# so Fedora ships /usr/bin/sdl-freerdp and RHEL/CentOS ship only the X11 and
+# Wayland clients. Getting it would mean rebuilding the SRPM with
+# `--with sdl_client` (its BuildRequires -- pkgconfig(sdl2), pkgconfig(SDL2_ttf)
+# -- ARE satisfiable on el<N>, but pulling SDL2-devel drags in real SDL2 2.28.5,
+# which Conflicts with the base's sdl2-compat). wlfreerdp is a native Wayland
+# client, so it needs no SDL video-driver detour to begin with.
+#
+# There are no weak deps to turn on (freerdp Recommends/Suggests nothing); the
+# optional features are all compile-time. The el<N> build already has ON: ALSA,
+# PulseAudio, CUPS printing, USB redirection (libusb), smartcard (PCSC/PKCS11),
+# Kerberos, clipboard file transfer (FUSE), Cairo, JPEG, and the Opus/GSM/LAME/
+# FDK-AAC audio codecs -- i.e. everything that matters for a desktop session.
+# OFF in the RHEL build (bcond-gated, would need that same SRPM rebuild):
+# FFmpeg/swscale, OpenH264, OpenCL, soxr, uriparser and the AAD WebView popup.
+# H.264 decode is the only user-visible one, and it costs little here: RemoteFX
+# and the planar/interleaved codecs remain, so /gfx:RFX gives a fast session.
 dnf -y install --setopt=install_weak_deps=False \
     fuse \
+    freerdp \
     pam-u2f \
     linuxconsoletools \
     sysprof \
@@ -115,6 +146,12 @@ dnf -y install --setopt=install_weak_deps=False \
 # starts obsoleting it in favor of fuse3 instead of silently shipping without.
 [ -u /usr/bin/fusermount ] \
     || { echo "FATAL: /usr/bin/fusermount missing or not setuid after installing fuse"; exit 1; }
+
+# The NATIVE Wayland client is the whole point of adding freerdp on this desktop
+# -- fail loudly rather than silently shipping an X11-only RDP client if a future
+# el<N> build ever drops -DWITH_WAYLAND=ON.
+[ -x /usr/bin/wlfreerdp ] \
+    || { echo "FATAL: /usr/bin/wlfreerdp missing after installing freerdp (WITH_WAYLAND off?)"; exit 1; }
 
 # ===========================================================================
 # ### VR / XR (HP Reverb G2 + Monado runtime deps)
