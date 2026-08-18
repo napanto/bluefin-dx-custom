@@ -126,6 +126,53 @@ jobs:
           done
           [ -n "${cands}" ] \
             || { echo "FATAL: no amd64 bluefin-lts base among tags: stable lts 10"; exit 1; }
+
+          # --- base regression guard -------------------------------------------
+          # Upstream re-points stable/lts/10 freely, and they are not monotonic:
+          # the 2026-08-18 build resolved to a base created 2026-06-29 while the
+          # 2026-08-07 build had used one created 2026-07-31 -- i.e. we silently
+          # walked BACKWARDS a month of base packages. Nothing failed, which is
+          # exactly why it went unnoticed until someone read `bootc status`.
+          #
+          # Baseline is the base we shipped in the currently published image for
+          # THIS tag, recorded there as the dev.napanto.base.created label. Drop
+          # any candidate older than it and take the newest acceptable one; the
+          # rpmdb probe in the next step still gets an ordered list to walk.
+          # No baseline (first build after this change, or tag not published yet)
+          # -> accept everything and say so.
+          BASELINE="$(skopeo inspect "docker://${IMAGE_REGISTRY,,}/${IMAGE_NAME,,}:${{ matrix.tag }}" 2>/dev/null \
+                        | jq -r '.Labels["dev.napanto.base.created"] // empty')" || BASELINE=""
+          if [ -z "${BASELINE}" ]; then
+            echo "base-regression: no baseline label on the published :${{ matrix.tag }} (first run after this change?) -- accepting all candidates"
+          else
+            echo "base-regression: baseline (base shipped in published :${{ matrix.tag }}) = ${BASELINE}"
+            kept=""
+            for ref in ${cands}; do
+              created="$(skopeo inspect --config "docker://${ref}" 2>/dev/null \
+                           | jq -r '.config.Labels["org.opencontainers.image.created"] // empty')"
+              if [ -z "${created}" ]; then
+                echo "  ${ref}: no created label -- keeping (cannot judge)"
+              elif [ "${created}" \< "${BASELINE}" ]; then
+                echo "  ${ref}: created ${created} < baseline ${BASELINE} -- REGRESSION, dropping"
+                continue
+              else
+                echo "  ${ref}: created ${created} -- ok"
+              fi
+              kept="${kept}${kept:+ }${ref}"
+            done
+            if [ -z "${kept}" ]; then
+              if [ "${ALLOW_BASE_REGRESSION:-0}" = "1" ]; then
+                echo "base-regression: every candidate is older than ${BASELINE}, but ALLOW_BASE_REGRESSION=1 -- proceeding"
+              else
+                echo "FATAL: every bluefin-lts candidate is OLDER than the base we already shipped (${BASELINE})."
+                echo "       Upstream has rolled its tags back. Re-run with ALLOW_BASE_REGRESSION=1 to accept it."
+                exit 1
+              fi
+            else
+              cands="${kept}"
+            fi
+          fi
+
           echo "candidates=${cands}" >> "$GITHUB_OUTPUT"
           echo "Ordered candidates: ${cands}"
 
@@ -251,6 +298,11 @@ jobs:
           # shows the BASE image's created/version/revision, which is useless for
           # telling whether the running image carries a given commit.
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # Record WHICH base we built on, so the next run can detect an upstream
+          # tag rollback (see the base-regression guard in "Resolve base").
+          BASE_REF="${{ steps.base.outputs.base }}"
+          BASE_CREATED="$(podman inspect "${BASE_REF}" --format '{{index .Labels "org.opencontainers.image.created"}}' 2>/dev/null || true)"
+          [ -n "${BASE_CREATED}" ] || BASE_CREATED="unknown"
           podman build \
             --pull=always \
             --build-arg BASE_IMAGE="${{ steps.base.outputs.base }}" \
@@ -259,6 +311,8 @@ jobs:
             --build-arg BUILD_DATE="${BUILD_DATE}" \
             --build-arg IMAGE_VERSION="${DATE_TAG}" \
             --build-arg SOURCE_COMMIT="${{ github.sha }}" \
+            --build-arg BASE_CREATED="${BASE_CREATED}" \
+            --build-arg BASE_REF="${BASE_REF}" \
             -t "${IMAGE_NAME}:${{ matrix.tag }}" \
             -t "${IMAGE_NAME}:${DATE_TAG}" \
             -f Containerfile .

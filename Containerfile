@@ -191,6 +191,14 @@ RUN bootc container lint
 ARG BUILD_DATE=1970-01-01T00:00:00Z
 ARG IMAGE_VERSION=dev
 ARG SOURCE_COMMIT=unknown
+# Which upstream base this image was built on. Read back by the NEXT build's
+# base-regression guard (build.yml, "Resolve base"): upstream re-points
+# stable/lts/10 non-monotonically, and without this we silently walked a month
+# backwards on 2026-08-18. Not an OCI standard key, hence the dev.napanto prefix.
+ARG BASE_CREATED=unknown
+ARG BASE_REF=unknown
+LABEL dev.napanto.base.created="${BASE_CREATED}" \
+      dev.napanto.base.ref="${BASE_REF}"
 LABEL org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
       org.opencontainers.image.revision="${SOURCE_COMMIT}" \
