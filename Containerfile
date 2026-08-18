@@ -173,3 +173,26 @@ RUN rm -rf /tmp/build_files && \
     true
 
 RUN bootc container lint
+
+# ============================================================================
+# ### OCI LABELS
+# ============================================================================
+# MUST be last: labels are inherited from the base unless we override them, and
+# `bootc status` renders "Version: <image.version> (<image.created>)" from these.
+# Without this block both come straight from ghcr.io/projectbluefin/bluefin-lts,
+# so `bootc status` reported the BASE's build stamp (e.g. "10 (2026-06-29...)")
+# for an image actually built 2026-08-18, and image.revision pointed at
+# upstream's commit rather than ours -- useless for answering "does the running
+# image contain fix X?". The real build time was only visible in the manifest's
+# own Created field (skopeo inspect), never in bootc status.
+#
+# Defaults keep a plain `podman build` (no --build-arg) working and make an
+# unstamped local build obvious rather than silently claiming to be a release.
+ARG BUILD_DATE=1970-01-01T00:00:00Z
+ARG IMAGE_VERSION=dev
+ARG SOURCE_COMMIT=unknown
+LABEL org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.version="${IMAGE_VERSION}" \
+      org.opencontainers.image.revision="${SOURCE_COMMIT}" \
+      org.opencontainers.image.source="https://github.com/napanto/bluefin-dx-custom" \
+      org.opencontainers.image.description="Custom Bluefin DX bootc image (${KERNEL_FLAVOR} kernel flavor)"

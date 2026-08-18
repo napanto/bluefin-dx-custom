@@ -247,11 +247,18 @@ jobs:
         run: |
           set -euxo pipefail
           DATE_TAG="${{ matrix.tag }}.$(date +%Y%m%d)"
+          # Stamp OUR identity into the OCI labels. Without these, bootc status
+          # shows the BASE image's created/version/revision, which is useless for
+          # telling whether the running image carries a given commit.
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           podman build \
             --pull=always \
             --build-arg BASE_IMAGE="${{ steps.base.outputs.base }}" \
             --build-arg KERNEL_FLAVOR="${{ matrix.flavor }}" \
             --build-arg ZFS_REQUIRE="${{ matrix.zfs_require }}" \
+            --build-arg BUILD_DATE="${BUILD_DATE}" \
+            --build-arg IMAGE_VERSION="${DATE_TAG}" \
+            --build-arg SOURCE_COMMIT="${{ github.sha }}" \
             -t "${IMAGE_NAME}:${{ matrix.tag }}" \
             -t "${IMAGE_NAME}:${DATE_TAG}" \
             -f Containerfile .
