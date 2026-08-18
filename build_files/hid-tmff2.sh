@@ -60,8 +60,22 @@ depmod "${KVER}"
 printf '%s\n' 'hid-tmff-new' > /usr/lib/modules-load.d/hid-tmff2.conf
 
 # Ship the deadzone/jscal rule straight from the clone.
-install -D -m0644 ./udev/99-thrustmaster.rules \
-    /usr/lib/udev/rules.d/99-thrustmaster.rules
+# The deadzone rule used to live in the clone, but upstream deleted it
+# (verified 2026-08-19: no udev/ directory and no *.rules anywhere in the tree),
+# which broke every build with
+#   install: cannot stat './udev/99-thrustmaster.rules': No such file or directory
+# It is now vendored at files/udev/99-thrustmaster.rules and COPY'd by the
+# Containerfile. Still prefer the clone's copy, so upstream wins automatically if
+# it ever comes back.
+if [ -f ./udev/99-thrustmaster.rules ]; then
+    install -D -m0644 ./udev/99-thrustmaster.rules \
+        /usr/lib/udev/rules.d/99-thrustmaster.rules
+    echo "deadzone rule: taken from the clone (upstream ships it again)"
+else
+    test -f /usr/lib/udev/rules.d/99-thrustmaster.rules \
+        || { echo "FATAL: upstream dropped the deadzone rule and no vendored copy was COPY'd in"; exit 1; }
+    echo "deadzone rule: upstream no longer ships one; using the vendored copy"
+fi
 
 echo "hid-tmff2 OK: installed hid-tmff-new.ko (vermagic ${VM}) + udev rule"
 cd /; rm -rf "${WORK}"

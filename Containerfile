@@ -66,6 +66,7 @@ COPY files/udev/99-thrustmaster-wheel-perms.rules /usr/lib/udev/rules.d/99-thrus
 COPY files/udev/99-thrustmaster-uaccess.rules     /usr/lib/udev/rules.d/99-thrustmaster-uaccess.rules
 COPY files/udev/99-cie-acr122u.rules              /usr/lib/udev/rules.d/99-cie-acr122u.rules
 COPY files/udev/70-vr-reverb-g2.rules             /usr/lib/udev/rules.d/70-vr-reverb-g2.rules
+COPY files/udev/99-thrustmaster.rules             /usr/lib/udev/rules.d/99-thrustmaster.rules
 
 # VR (HP Reverb G2 / Monado): the `ujust vr-setup` recipe (60-custom.just is the
 # ublue-blessed auto-imported hook) and the vr-run/vr-start/vr-stop helpers.
