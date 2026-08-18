@@ -142,6 +142,27 @@ rpm -qp --qf 'fetched %{NAME}-%{VERSION}-%{RELEASE}\n' "${SRPM}" \
 # in the base). Everything else the spec asks for resolves from
 # appstream/crb/epel + the GNOME COPR (meson).
 dnf -y install --setopt=install_weak_deps=False rpm-build
+
+# The base ships libfdk-aac (from epel-multimedia), which OBSOLETES fdk-aac-free.
+# The spec's `BuildRequires: pkgconfig(fdk-aac)` would otherwise resolve to CRB's
+# fdk-aac-free-devel, whose fdk-aac-free dependency is then uninstallable, and
+# that takes the WHOLE builddep transaction down -- it is not a skippable
+# sub-dependency:
+#   package fdk-aac-free-devel-2.0.0-15.el10 from crb requires
+#   fdk-aac-free(x86-64) = 2.0.0-15.el10, but none of the providers can be
+#   installed / installed package libfdk-aac-1:2.0.3-2.el10 obsoletes it
+# So satisfy that capability up front from the SAME package family the base
+# already installed, and builddep stops reaching for the CRB one. (Missed
+# initially because a plain CentOS Stream 10 test container has no libfdk-aac,
+# so the conflict only appears on the real base.)
+if rpm -q libfdk-aac >/dev/null 2>&1 && ! rpm -q libfdk-aac-devel >/dev/null 2>&1; then
+    echo "base has libfdk-aac (obsoletes fdk-aac-free) -> installing libfdk-aac-devel for pkgconfig(fdk-aac)"
+    dnf -y install --setopt=install_weak_deps=False \
+        --enablerepo='epel-multimedia' libfdk-aac-devel
+fi
+rpm -q --whatprovides 'pkgconfig(fdk-aac)' >/dev/null 2>&1 \
+    || echo "NOTE: pkgconfig(fdk-aac) not satisfied yet; letting builddep resolve it"
+
 dnf -y builddep --setopt=install_weak_deps=False "${SRPM}"
 
 # --- rebuild ---------------------------------------------------------------
