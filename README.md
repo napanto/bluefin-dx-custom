@@ -219,6 +219,22 @@ The additions are kernel-independent and applied to **all five** variants:
   (verified absent, not backported), so the package installs but `/dev/ntsync`
   never appears. It **works** on `:lts-hwe` (latest-Fedora), `:lts-vanilla`
   and `:lts-vanilla-rt` (mainline ≥ 6.14).
+- **gnome-remote-desktop** (`build_files/gnome-remote-desktop.sh`): the base pulls
+  `gdm`/`mutter`/`gnome-shell` from the `c10s-gnome-50` COPR but leaves
+  `gnome-remote-desktop` on whatever CentOS AppStream ships (**49.3**), and RDP
+  **Remote Login** dies on that skew: grd 49 hands the authenticated connection to
+  GDM by calling `CreateRemoteDisplay` with the remote id as an object path `(o)`,
+  gdm 50 expects an options dict `a{sv}`, so GDM refuses, grd aborts the handover,
+  and the client's window closes a fraction of a second after the capabilities
+  exchange (reported as `ERRINFO_LOGOFF_BY_USER`). NLA/TLS are fine and per-user
+  *Desktop Sharing* is unaffected — only the GDM handover breaks. The step
+  rebuilds the newest Fedora grd whose **major matches the installed gdm** (Koji
+  SRPM → plain rebuild against el10 libraries; the Fedora spec's `%bcond` already
+  turns RDP **on** and VNC **off** for `rhel >= 10`, and every BuildRequires
+  exists in appstream/crb/epel) and installs it as `<ver>-<rel>.napanto.el<N>`
+  so its provenance is visible in `rpm -q`. **Self-disabling:** skipped entirely
+  once grd's major catches up with gdm's, at which point the step and its script
+  are dead weight and can be deleted.
 - **ZFS** (`build_files/zfs.sh`): OpenZFS rebuilt from source against the variant's
   kernel where the base `kmod-zfs` no longer matches (see *Caveats* above).
 - **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
@@ -246,6 +262,7 @@ build_files/
   kernel_post.sh           # post-common per-flavor fix-up (Fedora llvm-libs swap for perf)
   zfs.sh                   # rebuild OpenZFS (kmod + userspace) against the final kernel
   hid-tmff2.sh             # build the FFB kmod against the now-final kernel
+  gnome-remote-desktop.sh  # rebuild grd to match the base's GDM major (RDP Remote Login)
 files/udev/                # udev rules COPY'd for all variants
 files/dx/                  # dx system files (VS Code skel settings, docker-group hook)
 .github/workflows/build.yml  # Resolve base (amd64 digest) + matrix over the 5

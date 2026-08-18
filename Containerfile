@@ -125,6 +125,23 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/hplip-plugin.sh
 
 # ============================================================================
+# STEP 2d: GNOME REMOTE DESKTOP -- rebuild grd from Fedora sources so its MAJOR
+# matches the base's GDM. The base takes gdm/mutter/gnome-shell from the
+# c10s-gnome-50 COPR (and versionlocks them there) but leaves
+# gnome-remote-desktop on whatever CentOS AppStream ships (49.3), and the RDP
+# "Remote Login" handover breaks across that major: grd 49 calls GDM's
+# CreateRemoteDisplay passing the remote id as an object path "(o)" while gdm 50
+# expects an options dict "a{sv}", so GDM refuses, grd aborts the handover, and
+# EVERY RDP login dies right after the capabilities exchange (the client reports
+# the cancellation as ERRINFO_LOGOFF_BY_USER). Kernel-independent and
+# SELF-DISABLING -- it no-ops as soon as grd's major catches up with gdm's, at
+# which point this step and the script can be deleted. Full story in the script
+# header.
+# ============================================================================
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/gnome-remote-desktop.sh
+
+# ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.
 # (hwe/vanilla*: swap llvm-libs to fc<latest> LAST -- after bcc dragged in el<N>
 #  llvm -- so the Fedora perf links its LLVM symbol set and actually runs. No-op
