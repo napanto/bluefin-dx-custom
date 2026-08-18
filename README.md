@@ -235,6 +235,23 @@ The additions are kernel-independent and applied to **all five** variants:
   so its provenance is visible in `rpm -q`. **Self-disabling:** skipped entirely
   once grd's major catches up with gdm's, at which point the step and its script
   are dead weight and can be deleted.
+- **VAAPI** (`build_files/amdgpu-vaapi.sh`): el<N> ships **no VA driver at all** --
+  appstream/crb/epel, negativo17 and RPM Fusion EL10 have no `mesa-va-drivers`,
+  and the distro's own `libgallium` is built without the VA state tracker (no
+  `__vaDriverInit` export). So `/usr/lib64/dri` contains no `*_drv_video.so` and
+  every VAAPI consumer silently falls back to software -- `gnome-remote-desktop`
+  logs `Did not initialize VAAPI` and encodes RemoteFX progressive on the CPU
+  while the RDP client advertises `H264 (AVC444): true`. This step installs
+  AMD's own **repo.radeon.com** graphics stack, which is built *for* el<N>
+  (right glibc, ships its own LLVM) and lands under `/opt/amdgpu`, leaving the
+  system mesa's GL/Vulkan/gbm untouched. Its `%post` symlinks only the
+  `*_drv_video.so` into `/usr/lib64/dri`, so libva finds them on the **default**
+  search path -- no `LIBVA_DRIVERS_PATH` anywhere, and the win is system-wide,
+  not RDP-specific. Verified on an RX 7900 XTX (navi31): `vainfo` reports
+  `VAEntrypointEncSlice` for H264 ConstrainedBaseline/Main/High, HEVC
+  Main/Main10 and AV1. The Fedora `freeworld` driver **cannot** be used here (it
+  needs `GLIBC_2.43`; el10 has 2.39) and AlmaLinux's is a stub with no VA
+  frontend. Self-disabling once the distro ships its own.
 - **ZFS** (`build_files/zfs.sh`): OpenZFS rebuilt from source against the variant's
   kernel where the base `kmod-zfs` no longer matches (see *Caveats* above).
 - **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
@@ -263,6 +280,7 @@ build_files/
   zfs.sh                   # rebuild OpenZFS (kmod + userspace) against the final kernel
   hid-tmff2.sh             # build the FFB kmod against the now-final kernel
   gnome-remote-desktop.sh  # rebuild grd to match the base's GDM major (RDP Remote Login)
+  amdgpu-vaapi.sh          # AMD's el<N> mesa VA driver (el<N> ships none) -> hardware H.264/HEVC/AV1
 files/udev/                # udev rules COPY'd for all variants
 files/dx/                  # dx system files (VS Code skel settings, docker-group hook)
 .github/workflows/build.yml  # Resolve base (amd64 digest) + matrix over the 5

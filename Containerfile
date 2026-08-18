@@ -142,6 +142,21 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/gnome-remote-desktop.sh
 
 # ============================================================================
+# STEP 2e: AMD VAAPI -- el<N> ships NO VA driver at all (appstream/crb/epel,
+# negativo17 and RPM Fusion EL10 have none, and the distro's own libgallium is
+# built without the VA state tracker), so /usr/lib64/dri has no *_drv_video.so
+# and every VAAPI consumer silently falls back to software. gnome-remote-desktop
+# in particular logs "Did not initialize VAAPI" and encodes RemoteFX progressive
+# on the CPU while the client is advertising H264 AVC444. AMD's repo.radeon.com
+# stack is built FOR el<N> (right glibc, own LLVM) and installs under
+# /opt/amdgpu, leaving the system mesa alone. Kernel-independent; benefits every
+# VAAPI consumer, not just RDP. See the script header for why the Fedora
+# freeworld and AlmaLinux packages cannot work here.
+# ============================================================================
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/amdgpu-vaapi.sh
+
+# ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.
 # (hwe/vanilla*: swap llvm-libs to fc<latest> LAST -- after bcc dragged in el<N>
 #  llvm -- so the Fedora perf links its LLVM symbol set and actually runs. No-op
