@@ -165,16 +165,55 @@ rpm -q --whatprovides 'pkgconfig(fdk-aac)' >/dev/null 2>&1 \
 
 dnf -y builddep --setopt=install_weak_deps=False "${SRPM}"
 
-# --- rebuild ---------------------------------------------------------------
-# build_jobs() caps parallelism by BOTH nproc and MemAvailable/2GiB -- an
-# unbounded -j here is how you OOM a builder.
+# --- unpack, patch, repack --------------------------------------------------
+# We cannot use `rpmbuild --rebuild` any more: the sources need our scale patch
+# applied before the build. Unpack the SRPM, patch the tree, repack the tarball
+# under its original name so the spec still finds it, then build the spec.
+#
+# THE PATCH (patches/grd-0001-rebuild-virtual-monitor-on-scale-change.patch):
+# mutter latches a virtual monitor's preferred scale only while BUILDING it, so
+# a scale that arrives later -- which is exactly what happens with a client that
+# sends no monitor definitions (MonitorCount=0), where the real DPI only comes
+# over the Display Control channel after the monitor already exists -- is
+# silently dropped and the session stays at 100%. grd already rebuilds on a
+# layout change; the patch makes it treat a scale change the same way. Verified
+# on hardware: session comes up at 2.0 with no client-side /scale-desktop.
 TOP="${WORK}/rpmbuild"
 JOBS="$(build_jobs)"
+
+rpm2cpio "${SRPM}" | cpio -idm --quiet
+TARBALL="$(ls gnome-remote-desktop-*.tar.xz)"
+SRCDIR="${TARBALL%.tar.xz}"
+tar xf "${TARBALL}"
+
+SCALE_PATCH="${SCRIPT_DIR}/patches/grd-0001-rebuild-virtual-monitor-on-scale-change.patch"
+[ -f "${SCALE_PATCH}" ] || { echo "FATAL: ${SCALE_PATCH} missing"; exit 1; }
+if ! patch -p1 -d "${SRCDIR}" < "${SCALE_PATCH}"; then
+    echo "FATAL: the RDP scale patch no longer applies to gnome-remote-desktop ${GRD_VER}."
+    echo "       Refresh patches/grd-0001-rebuild-virtual-monitor-on-scale-change.patch"
+    echo "       against the new sources, or delete it and this block if upstream fixed it"
+    echo "       (check whether grd rebuilds the virtual monitor when only the scale changes)."
+    exit 1
+fi
+
+# Repack under the SAME name so Source0 still resolves.
+rm -f "${TARBALL}"
+tar cJf "${TARBALL}" "${SRCDIR}"
+
+install -d "${TOP}/SOURCES" "${TOP}/SPECS"
+cp "${TARBALL}" "${TOP}/SOURCES/"
+# the spec's own Patch0 (gnutls-anontls.patch) and any other packaged sources
+for f in *.patch; do
+    [ "$(basename "${f}")" = "$(basename "${SCALE_PATCH}")" ] && continue
+    cp "${f}" "${TOP}/SOURCES/" 2>/dev/null || true
+done
+cp gnome-remote-desktop.spec "${TOP}/SPECS/"
+
 rpmbuild \
     --define "_topdir ${TOP}" \
     --define "dist .${DIST_MARK}.el${EL}" \
     --define "_smp_build_ncpus ${JOBS}" \
-    --rebuild "${SRPM}"
+    -bb "${TOP}/SPECS/gnome-remote-desktop.spec"
 
 GRD_RPM="$(find "${TOP}/RPMS" -type f -name "gnome-remote-desktop-${GRD_VER}-*.rpm" \
            ! -name '*debuginfo*' ! -name '*debugsource*' | head -1)"

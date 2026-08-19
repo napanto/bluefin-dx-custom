@@ -1,0 +1,95 @@
+Rebuild the virtual monitor when only the RDP scale changes.
+
+mutter latches a virtual monitor's preferred scale only while BUILDING it: the
+org.gnome.preferred-scale PipeWire tag reaches
+meta_screen_cast_virtual_stream_src_tag_changed(), which feeds
+meta_virtual_mode_info_set_preferred_scale() and ultimately
+meta_monitor_set_default_scale(). Changing the tag on an EXISTING monitor does
+nothing.
+
+That is fatal for a client that sends no monitor definitions. Verified on
+FreeRDP's SDL3 client (MonitorCount=0, HasMonitorAttributes=0): the initial
+config is taken from the Client Core Data, whose DesktopScaleFactor is 100, and
+the true scale only arrives moments later over the Display Control channel:
+
+  [SCALE-DEBUG] core-data path used: FreeRDP_DesktopScaleFactor=100
+  [SCALE-DEBUG] pipewire tag org.gnome.preferred-scale=1
+  gnome-shell: Added virtual monitor Meta-0        <- built at 1.0
+  [SCALE-DEBUG] disp-layout: DesktopScaleFactor=200
+  [SCALE-DEBUG] pipewire tag org.gnome.preferred-scale=2   <- ignored, monitor exists
+
+grd reuses the surfaces because the monitor count and size are unchanged, so the
+corrected scale is dropped and the session stays at 100%. grd already rebuilds on
+a layout change; treat a scale change the same way.
+
+Verified on the workstation (RX 7900 XTX, 3840x2400 client at 200%): with the patch the
+session comes up at scale 2.0 with no client-side /scale-desktop flag --
+"Removed virtual monitor Meta-0" / "Added virtual monitor Meta-0" immediately
+after the disp-layout update, then preferred-scale=2.
+
+--- a/src/grd-rdp-layout-manager.c
++++ b/src/grd-rdp-layout-manager.c
+@@ -708,6 +708,32 @@
+   g_hash_table_remove_all (layout_manager->surface_table);
+ }
+ 
++static gboolean
++virtual_monitor_scale_changed (GrdRdpLayoutManager *layout_manager)
++{
++  GrdRdpMonitorConfig *monitor_config = layout_manager->current_monitor_config;
++  SurfaceContext *surface_context = NULL;
++  GHashTableIter iter;
++  uint32_t i = 0;
++
++  if (!monitor_config->is_virtual)
++    return FALSE;
++
++  g_hash_table_iter_init (&iter, layout_manager->surface_table);
++  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &surface_context) &&
++         i < monitor_config->monitor_count)
++    {
++      if (surface_context->virtual_monitor &&
++          surface_context->virtual_monitor->scale !=
++          monitor_config->virtual_monitors[i].scale)
++        return TRUE;
++
++      ++i;
++    }
++
++  return FALSE;
++}
++
+ static void
+ dispose_unneeded_surfaces (GrdRdpLayoutManager *layout_manager)
+ {
+@@ -719,6 +745,30 @@
+ 
+   dispose_physical_monitor_streams (layout_manager);
+ 
++  /* mutter latches the preferred scale only while BUILDING a virtual monitor:
++   * the org.gnome.preferred-scale PipeWire tag reaches
++   * meta_screen_cast_virtual_stream_src_tag_changed(), which feeds
++   * meta_virtual_mode_info_set_preferred_scale() and finally
++   * meta_monitor_set_default_scale(). Updating the tag on an EXISTING monitor
++   * therefore changes nothing.
++   *
++   * That is exactly what happens with a client that does not send monitor
++   * definitions (MonitorCount == 0): the initial config comes from the Client
++   * Core Data, whose DesktopScaleFactor is often 100, and the real scale only
++   * arrives moments later over the Display Control channel. The surfaces are
++   * reused because the monitor count and size are unchanged, so the corrected
++   * scale is silently dropped and the session stays at 100%.
++   *
++   * Treat a scale change like a layout change and rebuild the surfaces, so the
++   * virtual monitor is recreated and mutter picks up the new scale. */
++  if (virtual_monitor_scale_changed (layout_manager))
++    {
++      g_debug ("[RDP] Layout manager: Virtual monitor scale changed, "
++               "recreating surfaces so the new scale takes effect");
++      g_hash_table_remove_all (layout_manager->surface_table);
++      return;
++    }
++
+   if (g_hash_table_size (layout_manager->surface_table) <= n_target_surfaces)
+     return;
+ 
