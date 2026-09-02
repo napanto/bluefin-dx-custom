@@ -174,6 +174,25 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/gnome-rounded-blur.sh
 
 # ============================================================================
+# STEP 2g: UUPD GREETER FIX -- stop uupd's Flatpak module from failing every
+# night on GDM's greeter. uupd enumerates logged-in users from logind and maps
+# each UID back to a name with Go's os/user; the shipped uupd is a STATICALLY
+# linked (cgo-less) binary, so that lookup reads /etc/passwd and nothing else,
+# while gdm 50 runs its greeter as a dynamic systemd-userdb user that lives only
+# in GDM's own varlink service. The lookup fails, uupd records a module failure
+# with empty output, and every run ends in a false "Some System Updates Failed"
+# even though all the real updates succeeded. Adding the greeter to /etc/passwd
+# does NOT work (GDM skips UIDs/names it finds in NSS and allocates the next
+# suffixed one instead), so the module is disabled and its work is done by a
+# wrapper that only addresses users `getent -s files passwd` can resolve --
+# exactly the set uupd itself can address. Kernel-independent and
+# SELF-DISABLING: it no-ops as soon as the base ships a cgo-enabled uupd, whose
+# os/user goes through NSS. Full story in the script header.
+# ============================================================================
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/uupd-greeter-fix.sh
+
+# ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.
 # (hwe/vanilla*: swap llvm-libs to fc<latest> LAST -- after bcc dragged in el<N>
 #  llvm -- so the Fedora perf links its LLVM symbol set and actually runs. No-op
