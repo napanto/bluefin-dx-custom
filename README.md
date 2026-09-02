@@ -252,6 +252,31 @@ The additions are kernel-independent and applied to **all five** variants:
   Main/Main10 and AV1. The Fedora `freeworld` driver **cannot** be used here (it
   needs `GLIBC_2.43`; el10 has 2.39) and AlmaLinux's is a stub with no VA
   frontend. Self-disabling once the distro ships its own.
+- **Rounded blur for Blur my Shell** (`build_files/gnome-rounded-blur.sh`): Blur
+  my Shell (`blur-my-shell@aunetx`, shipped in the base) no longer rounds the
+  corners of its *dynamic* blur itself — it resolves an external GI library at
+  runtime (`await import_in_shell_only('gi://Blur')`), and without it the
+  extension's preferences show the *gnome-rounded-blur not found* notice and
+  dynamic blur keeps square-corner artifacts. That library
+  ([kancko/gnome-rounded-blur](https://github.com/kancko/gnome-rounded-blur), a
+  copy of gnome-shell's `ShellBlurEffect` with a corner mask in its own GIR
+  namespace) is **not packaged for el<N>** — the COPR upstream's
+  [GUIDE.md](https://github.com/aunetx/blur-my-shell/blob/master/scripts/GUIDE.md)
+  points Fedora users at builds only for `fedora-44`/`rawhide` — and it links
+  mutter's **private** clutter+cogl, so it is valid *only* for the exact mutter
+  it was compiled against (upstream's own installer says to re-run it after
+  every mutter update). This step builds it here, **after** the base's GNOME 50
+  COPR packages are pinned, so every nightly image carries a library built
+  against its own mutter and nothing has to be re-run on the host. It is
+  packaged as an **RPM**, `gnome-rounded-blur-<ver>-1.mutter<MAJ>.napanto.el<N>`,
+  so `rpm -q` shows the mutter major it was built for and rpm's automatic ELF
+  dependency on `libmutter-clutter-<API>.so.0` turns a future mutter-major skew
+  into a loud dependency error rather than a silent runtime failure. The mutter
+  API version is **read off the installed `libmutter-<N>.pc`** (mutter 50 →
+  `libmutter-18`) and patched into `meson.build`, so a mutter 51 base builds
+  without edits. Set `GRB_RPM_OUTDIR` to lift the RPM out of a throwaway
+  container and apply the same library to a running host with
+  `rpm-ostree install -A ./gnome-rounded-blur-*.rpm`.
 - **ZFS** (`build_files/zfs.sh`): OpenZFS rebuilt from source against the variant's
   kernel where the base `kmod-zfs` no longer matches (see *Caveats* above).
 - **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
@@ -281,6 +306,7 @@ build_files/
   hid-tmff2.sh             # build the FFB kmod against the now-final kernel
   gnome-remote-desktop.sh  # rebuild grd to match the base's GDM major (RDP Remote Login)
   amdgpu-vaapi.sh          # AMD's el<N> mesa VA driver (el<N> ships none) -> hardware H.264/HEVC/AV1
+  gnome-rounded-blur.sh    # build gi://Blur against this image's mutter (Blur my Shell rounded blur)
 files/udev/                # udev rules COPY'd for all variants
 files/dx/                  # dx system files (VS Code skel settings, docker-group hook)
 .github/workflows/build.yml  # Resolve base (amd64 digest) + matrix over the 5

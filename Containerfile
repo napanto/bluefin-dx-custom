@@ -158,6 +158,22 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/amdgpu-vaapi.sh
 
 # ============================================================================
+# STEP 2f: GNOME ROUNDED BLUR -- build the `gi://Blur` helper library
+# (kancko/gnome-rounded-blur) that Blur my Shell needs for ROUNDED dynamic blur.
+# The extension is in the base but the library is not packaged for el<N> (its
+# COPR is fedora-44/rawhide only), and because it links mutter's clutter+cogl it
+# is valid ONLY for the mutter it was compiled against -- upstream tells you to
+# reinstall it by hand after every mutter update. Building it HERE, after the
+# base's GNOME 50 COPR packages are pinned, makes that automatic: each nightly
+# ships a library built against its own mutter. Packaged as an RPM so rpm owns
+# the files and the ELF dep on libmutter-clutter-<API>.so.0 turns a future
+# mutter-major skew into a loud error instead of a silent "gi://Blur not found".
+# Kernel-independent; placed with the other userspace steps.
+# ============================================================================
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/gnome-rounded-blur.sh
+
+# ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.
 # (hwe/vanilla*: swap llvm-libs to fc<latest> LAST -- after bcc dragged in el<N>
 #  llvm -- so the Fedora perf links its LLVM symbol set and actually runs. No-op
