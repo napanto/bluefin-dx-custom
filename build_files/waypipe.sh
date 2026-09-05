@@ -111,10 +111,66 @@ dnf -y install --setopt=install_weak_deps=False \
 command -v bindgen >/dev/null \
     || { echo "FATAL: bindgen not on PATH after installing bindgen-cli (wrap-gbm's build.rs shells out to it by name)"; exit 1; }
 
+# --- point bindgen at a libclang that can find its own builtin headers -------
+# bindgen-cli has NO link-time dependency on libclang (rpm -q --requires lists
+# only clang-libs): it dlopen()s one at runtime through clang-sys, which walks
+# the ldconfig cache and takes the highest version it finds. libclang then
+# locates its builtin headers (stddef.h & co) RELATIVE TO ITS OWN .so path --
+# and that is where el<N> breaks it. The distro ships the same library twice:
+#
+#     /usr/lib64/libclang.so.22.1               <- resource dir ../lib/clang/22  OK
+#     /usr/lib64/llvm22/lib64/libclang.so.22.1  <- ../lib/clang/22 does NOT exist
+#     /usr/lib64/llvm20/lib64/libclang.so.20.1  <- ditto (compat clang20-libs,
+#                                                  already in the base via bcc)
+#
+# and only the FIRST has /usr/lib/clang/<major>/include next to it. The versioned
+# llvm<N> copies are in the ldconfig cache too (llvm<N>-x86_64.conf), so an
+# unpinned clang-sys happily loads one of those and every bindgen run then dies
+# with the misleading "/usr/include/lz4.h:43:10: fatal error: 'stddef.h' file not
+# found" -- the header is installed, libclang is just looking in a directory that
+# does not exist. Hit exactly that on the first CI build of this step.
+#
+# So pin both halves, derived from the installed package rather than hardcoded:
+# LIBCLANG_PATH makes clang-sys load the correctly-rooted .so, and CPATH puts the
+# matching builtin include dir on the search path unconditionally -- belt and
+# braces, because CPATH is honoured by ANY libclang that ends up loaded.
+LIBCLANG_SO="$(rpm -ql clang-libs | grep -E '^/usr/lib64/libclang\.so\.[0-9.]+$' | sort -V | tail -1 || true)"
+[ -n "${LIBCLANG_SO}" ] \
+    || { echo "FATAL: clang-libs ships no /usr/lib64/libclang.so.<ver>; every libclang it has is under a versioned llvm<N> dir with no resource directory beside it"; exit 1; }
+LIBCLANG_PATH="$(dirname "${LIBCLANG_SO}")"
+export LIBCLANG_PATH
+
+# (Both greps carry `|| true`: with `set -o pipefail` a no-match would abort the
+# script on grep's exit status instead of reaching the explanatory FATAL below.)
+CLANG_STDDEF="$(rpm -ql clang-libs | grep -E '/include/stddef\.h$' | sort -V | tail -1 || true)"
+[ -n "${CLANG_STDDEF}" ] \
+    || { echo "FATAL: clang-libs ships no builtin stddef.h; bindgen cannot preprocess any header without it"; exit 1; }
+CLANG_BUILTIN_INC="$(dirname "${CLANG_STDDEF}")"
+[ -d "${CLANG_BUILTIN_INC}" ] \
+    || { echo "FATAL: clang's builtin header directory ${CLANG_BUILTIN_INC} does not exist on disk"; exit 1; }
+export CPATH="${CLANG_BUILTIN_INC}"
+echo "bindgen: LIBCLANG_PATH=${LIBCLANG_PATH} CPATH=${CPATH}"
+
+# Prove it BEFORE cargo spends three minutes getting to the first build.rs: the
+# failure this guards against surfaces as a clang diagnostic buried in build-script
+# output, which is a miserable thing to debug from a CI log.
+SMOKE="$(mktemp -d)"
+printf '#include <stddef.h>\nsize_t waypipe_bindgen_smoke(void);\n' > "${SMOKE}/smoke.h"
+if ! bindgen --output "${SMOKE}/smoke.rs" "${SMOKE}/smoke.h" -- -I/usr/include; then
+    echo "FATAL: bindgen cannot resolve clang's builtin headers -- the wrap-lz4/wrap-zstd/wrap-gbm build scripts would all fail. Diagnostics:"
+    echo "  LIBCLANG_PATH=${LIBCLANG_PATH}"
+    echo "  CPATH=${CPATH}"
+    ls "${CLANG_BUILTIN_INC}/stddef.h" || true
+    ldconfig -p | grep -i libclang || true
+    exit 1
+fi
+rm -rf "${SMOKE}"
+echo "bindgen OK: builtin headers resolve"
+
 # --- is this step still needed? ---------------------------------------------
 # Informational only (see NOT SELF-DISABLING above). If appstream catches up,
 # say so loudly in the build log so the step can be retired by hand.
-DISTRO_WP="$(dnf -q repoquery --latest-limit=1 --qf '%{version}\n' waypipe 2>/dev/null | tail -1 || true)"
+DISTRO_WP="$(dnf -q repoquery --available --qf '%{version}\n' waypipe | sort -V | tail -1 || true)"
 if [ -n "${DISTRO_WP}" ] \
    && [ "$(printf '%s\n%s\n' "${WAYPIPE_SERIES}.0" "${DISTRO_WP}" | sort -V | head -1)" = "${WAYPIPE_SERIES}.0" ]; then
     echo "NOTE: CentOS el${EL} now ships waypipe ${DISTRO_WP} (>= ${WAYPIPE_SERIES}); this source build is redundant and the step can be replaced with 'dnf install waypipe'"
