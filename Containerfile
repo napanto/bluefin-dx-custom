@@ -4,9 +4,9 @@
 #
 # A single, centralized set of "additions" (packages + observability tools +
 # ntsync autoload + CIE/Thrustmaster udev rules + the dx developer overlay + a
-# rebuilt OpenZFS + the hid-tmff2 FFB kmod) is applied to every variant via
-# build_files/. The ONLY thing that differs per variant is the kernel handling,
-# passed in as build args:
+# rebuilt OpenZFS + the hid-tmff2 FFB kmod + a from-source waypipe for remote
+# Wayland apps) is applied to every variant via build_files/. The ONLY thing
+# that differs per variant is the kernel handling, passed in as build args:
 #
 #   BASE_IMAGE      the projectbluefin bluefin-lts base to build on. Since the
 #                   ublue-os -> projectbluefin org migration (2026-07) every
@@ -45,6 +45,33 @@
 #     -t ghcr.io/napanto/bluefin-dx-custom:lts .
 
 ARG BASE_IMAGE=ghcr.io/projectbluefin/bluefin-lts:stable
+
+# ============================================================================
+# ### STAGE: waypipe-build -- compile waypipe, ship only the binary
+# ============================================================================
+# CentOS Stream <N> appstream is stuck on waypipe 0.8.6, which predates the
+# 0.9 wire-protocol version negotiation and therefore CANNOT talk to a modern
+# client -- and it fails SILENTLY (the remote command just runs with
+# WAYLAND_DISPLAY unset, nothing logged). So we build a current one from source.
+#
+# It gets its own stage because the build needs the whole Rust toolchain plus
+# clang-libs (which drags gcc-toolset-15-gcc-c++ into /opt) -- roughly a
+# gigabyte of build-only packages that have no business in a desktop image. The
+# final stage COPYs exactly one file out of here. Everything else is discarded.
+#
+# FROM ${BASE_IMAGE}, not a plain centos:stream10: the binary must link against
+# the SAME glibc the final image runs (2.39 today), and the base is already
+# pulled, so the stage costs no extra download. The version rule ("stay
+# wire-compatible with the CLIENT's waypipe") lives in build_files/waypipe.sh --
+# read it before bumping.
+FROM ${BASE_IMAGE} AS waypipe-build
+COPY build_files/lib.sh build_files/waypipe.sh /tmp/build_files/
+RUN --mount=type=cache,target=/var/cache/dnf \
+    chmod +x /tmp/build_files/waypipe.sh && /tmp/build_files/waypipe.sh
+
+# ============================================================================
+# ### FINAL IMAGE
+# ============================================================================
 FROM ${BASE_IMAGE}
 
 # KERNEL_FLAVOR: stock | hwe | rt-el10 | vanilla | vanilla-rt
@@ -191,6 +218,28 @@ RUN --mount=type=cache,target=/var/cache/dnf \
 # ============================================================================
 RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/uupd-greeter-fix.sh
+
+# ============================================================================
+# STEP 2h: WAYPIPE -- take the binary built in the waypipe-build stage above.
+# ============================================================================
+# Wayland's "ssh -X": the client runs `waypipe ssh <host> <app>` and the remote
+# app's surfaces come back over the ssh channel. It only works if BOTH ends
+# speak a compatible wire protocol, and the el<N> package (0.8.6) does not --
+# see the stage header and build_files/waypipe.sh for the full why.
+#
+# The verification below runs against the FINAL image on purpose: a glibc or
+# soname skew between the build stage and the runtime is exactly the class of
+# breakage a COPY --from can introduce, and `ldd` is where it shows up. lz4 and
+# zstd are linked (and in the base); libgbm is dlopen()ed via bindgen's
+# --dynamic-loading, so it must NOT appear here.
+COPY --from=waypipe-build /usr/bin/waypipe /usr/bin/waypipe
+RUN set -eux; \
+    test -x /usr/bin/waypipe; \
+    if ldd /usr/bin/waypipe | grep -q 'not found'; then \
+        echo "FATAL: /usr/bin/waypipe has unresolved shared libraries in the final image"; \
+        ldd /usr/bin/waypipe; exit 1; \
+    fi; \
+    /usr/bin/waypipe --version
 
 # ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.

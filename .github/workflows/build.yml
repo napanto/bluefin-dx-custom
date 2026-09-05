@@ -399,6 +399,29 @@ jobs:
               || { echo "MISSING realtime-setup/tuned-profiles-realtime"; exit 1; }
             command -v tuna >/dev/null || { echo "MISSING tuna"; exit 1; }
 
+            # Remote GUI apps: X11 clients ride sshd'"'"'s own forwarding (which
+            # needs xauth -- without it sshd answers "X11 forwarding request
+            # failed on channel 0" and leaves DISPLAY unset) and Wayland
+            # clients ride waypipe. The el<N> waypipe (0.8.6) predates the 0.9
+            # wire-version negotiation and fails SILENTLY against a modern
+            # client, so the image carries a source build instead: assert it is
+            # the from-source one (>= 0.9, not rpm-owned) and that it actually
+            # runs in the final image with every library it links resolvable.
+            [ -x /usr/bin/xauth ] || { echo "MISSING /usr/bin/xauth (sshd X11 forwarding)"; exit 1; }
+            rpm -q xorg-x11-xauth >/dev/null || { echo "MISSING xorg-x11-xauth"; exit 1; }
+            [ -x /usr/bin/waypipe ] || { echo "MISSING /usr/bin/waypipe"; exit 1; }
+            ldd /usr/bin/waypipe | grep -q "not found" \
+              && { echo "waypipe has unresolved shared libraries"; ldd /usr/bin/waypipe; exit 1; } || true
+            wp=$(waypipe --version | head -1 | awk "{print \$2}")
+            echo "waypipe ${wp}"
+            case "$wp" in
+              0.[0-8]|0.[0-8].*) echo "waypipe $wp predates the 0.9 wire-version negotiation"; exit 1 ;;
+            esac
+            for feat in "lz4: true" "zstd: true" "dmabuf: true"; do
+              waypipe --version | grep -qx "  $feat" \
+                || { echo "waypipe built without $feat"; exit 1; }
+            done
+
             # ntsync autoload drop-in must be present in EVERY tag (inert on
             # kernels < 6.14, i.e. the el<N> 6.12 stock/rt kernels).
             [ -f /usr/lib/modules-load.d/ntsync.conf ] \
@@ -448,7 +471,7 @@ jobs:
               echo "uupd greeter fix: applied (Flatpak module -> /usr/libexec/uupd-flatpak-wrapper)"
             fi
 
-            echo "Verified ${FLAVOR}: kernel ${KVER}, perf OK, hid-tmff2 vermagic OK, ntsync drop-in OK, rules present"
+            echo "Verified ${FLAVOR}: kernel ${KVER}, perf OK, hid-tmff2 vermagic OK, ntsync drop-in OK, rules present, xauth + waypipe ${wp} OK"
           '
 
       # --- Push (skipped on pull_request) ------------------------------------

@@ -200,8 +200,13 @@ The additions are kernel-independent and applied to **all five** variants:
   `pcsc-lite-acsccid` (from COPR `acshk/acsccid`, enabled only during install
   then disabled), `pam-u2f`, `linuxconsoletools`, a profiling/observability
   suite (`sysprof bpftrace bcc bcc-tools trace-cmd numactl sysstat iproute
-  util-linux`), and `wireshark`. `perf` is **not** here — `kernel.sh` owns it so
-  it matches the kernel.
+  util-linux`), `wireshark`, and `xorg-x11-xauth`. `perf` is **not** here —
+  `kernel.sh` owns it so it matches the kernel.
+  `xorg-x11-xauth` is what makes **`ssh -X/-Y` into this host** work: the base
+  turns `X11Forwarding` **on** in `sshd_config` but ships no `xauth`, and sshd
+  does not complain about that at startup — it fails per *session*, so every
+  connection prints `X11 forwarding request failed on channel 0`, `DISPLAY` is
+  left unset, and remote X clients die with *cannot open display*.
 - **Realtime tools** (`common.sh` → `### REALTIME TOOLS`): `realtime-setup`,
   `tuna`, and `tuned-profiles-realtime` are shipped in **every** tag (not just the
   RT kernels). `tuna` is in el10 baseos; `realtime-setup` +
@@ -277,6 +282,28 @@ The additions are kernel-independent and applied to **all five** variants:
   without edits. Set `GRB_RPM_OUTDIR` to lift the RPM out of a throwaway
   container and apply the same library to a running host with
   `rpm-ostree install -A ./gnome-rounded-blur-*.rpm`.
+- **waypipe** (`build_files/waypipe.sh`, built in its **own build stage**):
+  Wayland's answer to `ssh -X` — the client runs `waypipe ssh <host> <app>` and
+  the remote app's surfaces come back over the ssh channel. CentOS Stream `<N>`
+  appstream is stuck on **0.8.6**, which predates the **wire-protocol version
+  negotiation added in 0.9**, so against a current client it does not work — and
+  it does not *say* so either: the remote command simply runs with
+  `WAYLAND_DISPLAY` **unset** and nothing is logged at either end. So the image
+  carries a source build instead: the newest upstream tag in a **pinned
+  `major.minor` series** (`WAYPIPE_SERIES`, `0.11` today), built with
+  `lz4,zstd,dmabuf,gbmfallback` and **without** `video` (that one wants the
+  ffmpeg dev libraries and a shader toolchain, and over a LAN the plain
+  DMABUF/shm path is already fast enough). It builds in a separate
+  `FROM ${BASE_IMAGE} AS waypipe-build` stage — the Rust toolchain plus
+  `clang-libs` is ~1 GB of build-only packages — and the final image takes
+  **only the stripped binary**, verified there with `ldd` (no unresolved
+  libraries: a glibc/soname skew across a `COPY --from` is exactly what that
+  catches) and `waypipe --version` (which also proves the feature selection took
+  effect). **Version rule:** this binary must stay wire-compatible with the
+  waypipe on the *client* — compatibility is per `major.minor`, so patch
+  releases float freely but `WAYPIPE_SERIES` must be bumped when the client's
+  waypipe moves to a new minor. A skew produces **no error message**, only a
+  session with no `WAYLAND_DISPLAY`.
 - **ZFS** (`build_files/zfs.sh`): OpenZFS rebuilt from source against the variant's
   kernel where the base `kmod-zfs` no longer matches (see *Caveats* above).
 - **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
@@ -295,6 +322,7 @@ The additions are kernel-independent and applied to **all five** variants:
 
 ```
 Containerfile              # ARG BASE_IMAGE + KERNEL_FLAVOR + ZFS_REQUIRE; FROM ${BASE_IMAGE}
+                           #   + a waypipe-build stage whose only output is /usr/bin/waypipe
 build_files/
   lib.sh                   # shared helpers: derive el version + latest Fedora,
                            #   Koji fetch, fcN repo, COPR, versionlock, OpenZFS ref pick
@@ -307,6 +335,7 @@ build_files/
   gnome-remote-desktop.sh  # rebuild grd to match the base's GDM major (RDP Remote Login)
   amdgpu-vaapi.sh          # AMD's el<N> mesa VA driver (el<N> ships none) -> hardware H.264/HEVC/AV1
   gnome-rounded-blur.sh    # build gi://Blur against this image's mutter (Blur my Shell rounded blur)
+  waypipe.sh               # build waypipe from source (el<N> ships 0.8.6, which cannot negotiate)
 files/udev/                # udev rules COPY'd for all variants
 files/dx/                  # dx system files (VS Code skel settings, docker-group hook)
 .github/workflows/build.yml  # Resolve base (amd64 digest) + matrix over the 5

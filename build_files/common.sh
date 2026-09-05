@@ -6,9 +6,10 @@
 # Contains, verbatim in behavior from the original single-image Containerfile:
 #   * ### PACKAGES        -- smartcard driver (COPR), U2F PAM, wheel tools, the
 #                            profiling/observability suite, wireshark, fuse2
-#                            (fusermount, for libfuse2-linked AppImages) and
+#                            (fusermount, for libfuse2-linked AppImages),
 #                            freerdp (the base ships only the libs -- this adds
-#                            the wlfreerdp/xfreerdp CLIENTS).
+#                            the wlfreerdp/xfreerdp CLIENTS) and xorg-x11-xauth
+#                            (sshd has X11Forwarding on but no xauth to honour it).
 #   * ### REALTIME TOOLS  -- realtime-setup, tuna, tuned-profiles-realtime in
 #                            EVERY tag (realtime-setup comes from the CentOS RT repo).
 #   * ### EXTRA TOOLS     -- nicstat/tiptop pulled from Fedora 43 (not in el10/EPEL10).
@@ -126,9 +127,19 @@ echo "udev GROUP= targets all resolvable"
 # FFmpeg/swscale, OpenH264, OpenCL, soxr, uriparser and the AAD WebView popup.
 # H.264 decode is the only user-visible one, and it costs little here: RemoteFX
 # and the planar/interleaved codecs remain, so /gfx:RFX gives a fast session.
+#
+# xorg-x11-xauth ships /usr/bin/xauth, the ONLY thing sshd needs to set up X11
+# forwarding. The base enables X11Forwarding in sshd_config but ships no xauth,
+# and sshd does not warn about that at startup -- it fails per session, at
+# connect time: the client prints "X11 forwarding request failed on channel 0",
+# DISPLAY is left unset in the remote environment, and every remote X client
+# then dies with "cannot open display". 35 kB, no interesting dependencies, and
+# it is the difference between `ssh -Y workstation <x11-app>` working and not.
+# (Wayland clients take the waypipe path instead -- STEP 2h in the Containerfile.)
 dnf -y install --setopt=install_weak_deps=False \
     fuse \
     freerdp \
+    xorg-x11-xauth \
     pam-u2f \
     linuxconsoletools \
     sysprof \
@@ -146,6 +157,14 @@ dnf -y install --setopt=install_weak_deps=False \
 # starts obsoleting it in favor of fuse3 instead of silently shipping without.
 [ -u /usr/bin/fusermount ] \
     || { echo "FATAL: /usr/bin/fusermount missing or not setuid after installing fuse"; exit 1; }
+
+# sshd resolves xauth through XAuthLocation, which defaults to the compile-time
+# path -- so a package that ever moved the binary would silently take X11
+# forwarding down again. Assert the binary is where sshd will look for it.
+command -v xauth >/dev/null \
+    || { echo "FATAL: xauth not on PATH after installing xorg-x11-xauth"; exit 1; }
+[ -x /usr/bin/xauth ] \
+    || { echo "FATAL: /usr/bin/xauth missing -- sshd's default XAuthLocation points there, X11 forwarding would fail per session"; exit 1; }
 
 # The NATIVE Wayland client is the whole point of adding freerdp on this desktop
 # -- fail loudly rather than silently shipping an X11-only RDP client if a future
