@@ -1,0 +1,137 @@
+Re-attach Remote Login sessions after the system daemon restarts.
+
+When gnome-remote-desktop --system restarts (cert renewal, crash, manual), the
+handover daemon of every existing Remote Login session sees the bus name
+vanish, and asks for its handover again when the name reappears. Three bugs
+then leave the session unreachable. Every later login is accepted on the
+greeter, GDM hands the client to the existing session, nobody there takes it,
+and the client lands back on the greeter asking for the password again. Seen on
+the workstation 2026-10-26 after a nightly restart; the race was lost at 00:55 and won on
+other nights:
+
+  00:55:13 [DaemonHandover] org.gnome.RemoteDesktop name vanished
+  11:19:07 [DaemonHandover] Could not get session id      <- every login try
+
+1. daemon-system claims org.gnome.RemoteDesktop and exports the dispatcher
+   BEFORE it has rebuilt Handovers/session<N> from GDM's RemoteDisplay objects
+   (that happens later, in on_gdm_object_manager_client_acquired). The
+   handover daemon's RequestHandover can therefore get NoHandover, after which
+   it watches the Handovers object manager for its object instead.
+
+2. That watch path resolves its own session with sd_pid_get_session(getpid()),
+   which has no answer for a process in user@<uid>.service, where the
+   gnome-remote-desktop-handover.service user unit runs. So it bails with
+   "Could not get session id" for every object, forever. daemon-system resolves
+   the same caller with a uid fallback (get_session_id_of_sender); use the same
+   fallback here so both sides compute the same object path.
+
+3. The object can also be exported between the NoHandover reply and the
+   manager's initial GetManagedObjects. Such objects are in the initial set and
+   never emit ::object-added, so scan the existing objects once the manager is
+   up. Because ::object-added and the scan can both request the handover, keep
+   only the first proxy; a second one would connect a second set of handlers and
+   take the client twice.
+
+Also in daemon-system: a handover abandoned before TakeClient (client gone
+mid-login, or nobody listening as above) leaves HandoverIsWaiting at TRUE.
+Setting TRUE again for the next client emits no PropertiesChanged, and the
+handover daemon only reacts to a change, so later logins fail even once the
+session is re-attached. Emit an explicit FALSE (flushed) before the TRUE.
+
+--- a/src/grd-daemon-handover.c
++++ b/src/grd-daemon-handover.c
+@@ -563,6 +563,23 @@ on_rdp_server_stopped (GrdDaemonHandover *daemon_handover)
+   teardown_handover (daemon_handover);
+ }
+ 
++static char *
++get_own_session_id (void)
++{
++  char *session_id;
++
++  /* Started as a systemd user service, this daemon lives in
++   * user@<uid>.service rather than in the session scope, so there is no
++   * session to find from our own pid. Fall back to the user's graphical
++   * session, exactly as daemon-system does when it resolves our
++   * RequestHandover call, so both sides agree on the object path. */
++  session_id = grd_get_session_id_from_pid (getpid ());
++  if (!session_id)
++    session_id = grd_get_session_id_from_uid (getuid ());
++
++  return session_id;
++}
++
+ static void
+ on_handover_object_added (GDBusObjectManager *manager,
+                           GDBusObject        *object,
+@@ -573,7 +590,10 @@ on_handover_object_added (GDBusObjectManager *manager,
+   const char *object_path;
+   GCancellable *cancellable;
+ 
+-  session_id = grd_get_session_id_from_pid (getpid ());
++  if (!daemon_handover->remote_desktop_dispatcher)
++    return;
++
++  session_id = get_own_session_id ();
+   if (!session_id)
+     {
+       g_warning ("[DaemonHandover] Could not get session id");
+@@ -608,6 +628,7 @@ on_handover_object_manager_acquired (GObject      *source_object,
+   g_autoptr (GDBusObjectManager) manager = NULL;
+   g_autoptr (GError) error = NULL;
+   GrdDaemonHandover *daemon_handover;
++  GList *objects, *l;
+ 
+   manager =
+     grd_dbus_remote_desktop_object_manager_client_new_for_bus_finish (result, 
+@@ -627,6 +648,17 @@ on_handover_object_manager_acquired (GObject      *source_object,
+ 
+   g_signal_connect (daemon_handover->handover_object_manager, "object-added",
+                     G_CALLBACK (on_handover_object_added), daemon_handover);
++
++  /* After a restart, daemon-system owns its bus name before it has rebuilt
++   * the handover objects from GDM, so our object can be exported between the
++   * NoHandover reply and this manager's initial GetManagedObjects. Objects
++   * that arrive that way never emit ::object-added; check them too. */
++  objects =
++    g_dbus_object_manager_get_objects (daemon_handover->handover_object_manager);
++  for (l = objects; l; l = l->next)
++    on_handover_object_added (daemon_handover->handover_object_manager,
++                              l->data, daemon_handover);
++  g_list_free_full (objects, g_object_unref);
+ }
+ 
+ static void
+@@ -688,6 +720,11 @@ on_remote_desktop_rdp_handover_proxy_acquired (GObject      *object,
+ 
+   stop_watching_handover_objects (daemon_handover);
+ 
++  /* ::object-added and the initial scan may both have requested it; a second
++   * set of handlers would take the client twice. */
++  if (daemon_handover->remote_desktop_handover)
++    return;
++
+   daemon_handover->remote_desktop_handover = g_steal_pointer (&proxy);
+ 
+   setup_handover (daemon_handover);
+--- a/src/grd-daemon-system.c
++++ b/src/grd-daemon-system.c
+@@ -1057,6 +1057,18 @@ on_remote_display_remote_id_changed (GrdDBusGdmRemoteDisplay *remote_display,
+ 
+   steal_handover_from_client (new_remote_client, remote_client);
+ 
++  /* A handover abandoned before TakeClient leaves HandoverIsWaiting at TRUE,
++   * and setting TRUE again emits nothing, so the session's handover daemon
++   * would never hear about this client. Emit an explicit FALSE first. */
++  if (grd_dbus_remote_desktop_rdp_handover_get_handover_is_waiting (
++        new_remote_client->handover_dst->interface))
++    {
++      grd_dbus_remote_desktop_rdp_handover_set_handover_is_waiting (
++        new_remote_client->handover_dst->interface, FALSE);
++      g_dbus_interface_skeleton_flush (
++        G_DBUS_INTERFACE_SKELETON (new_remote_client->handover_dst->interface));
++    }
++
+   grd_dbus_remote_desktop_rdp_handover_set_handover_is_waiting (
+     new_remote_client->handover_dst->interface, TRUE);
+ 

@@ -30,18 +30,22 @@
 #   OFF for rhel >= 10, and every BuildRequires it needs exists on el10
 #   (appstream + crb + epel: freerdp3 3.28, glslc, spirv-tools, fdk-aac-free,
 #   libva, opus, vulkan, tss2, libei, pipewire). So we fetch the newest Fedora
-#   SRPM whose major matches the INSTALLED gdm, rebuild it here, and install it
-#   over the base's grd. No patching -- a plain rebuild against el10 libraries.
+#   SRPM whose major matches the INSTALLED gdm, rebuild it here against el10
+#   libraries with patches/grd-*.patch applied, and install it over the base's
+#   grd.
 #
 #   Built as <ver>-<rel>.MARK.el<N> (see DIST_MARK) so `rpm -q` makes the
 #   provenance obvious and a future genuine el<N> build of the same version sorts
 #   BELOW ours rather than silently colliding with it.
 #
-# SELF-DISABLING
-#   The rebuild is skipped entirely once grd's major catches up with gdm's --
-#   i.e. as soon as CentOS AppStream (or the COPR) ships a matching grd. When
-#   that happens this whole step is dead weight: delete the script and its
-#   Containerfile STEP. It deliberately does NOT print the
+# WHEN IT STOPS
+#   Once grd's major catches up with gdm's (CentOS AppStream or the COPR ships a
+#   matching grd) the skew is gone, but the rebuild continues as long as
+#   patches/grd-*.patch exist, because they fix bugs upstream still has. Delete
+#   the patches as upstream absorbs them; with none left and the majors equal,
+#   delete the script and its Containerfile STEP. If the base ever gets AHEAD of
+#   gdm, the rebuild is skipped (never a downgrade) with a loud warning that the
+#   patches are not applied. It deliberately does NOT print the
 #   "WORKAROUND-INACTIVE:" marker, because cleanup-dead-workarounds.yml only
 #   knows how to cut a fenced block out of common.sh / kernel.sh -- it cannot
 #   remove a whole script + Containerfile step, and would just re-flag a name it
@@ -94,15 +98,22 @@ case "${GDM_MAJOR}${GRD_MAJOR}" in
     *[!0-9]*) echo "FATAL: non-numeric major (gdm='${GDM_MAJOR}' grd='${GRD_MAJOR}')"; exit 1 ;;
 esac
 
-# The skew is grd BEHIND gdm. Equal majors = fixed upstream, higher = the base
-# got ahead on its own; either way there is nothing for us to do.
-if [ "${GRD_MAJOR}" -ge "${GDM_MAJOR}" ]; then
-    echo "gnome-remote-desktop.sh: SKIP -- grd ${GRD_MAJOR} >= gdm ${GDM_MAJOR}, no handover skew; this step is now dead weight and can be deleted"
+# The skew is grd BEHIND gdm. Equal majors = skew fixed upstream, but our
+# patches/grd-*.patch still need carrying, so keep rebuilding. A base AHEAD of
+# gdm is never downgraded -- then the patches are lost, and that must be loud.
+if [ "${GRD_MAJOR}" -gt "${GDM_MAJOR}" ]; then
+    echo "gnome-remote-desktop.sh: SKIP -- grd ${GRD_MAJOR} > gdm ${GDM_MAJOR}, not downgrading it"
+    echo "WARNING: patches/grd-*.patch are NOT applied to this image's grd; check whether"
+    echo "         upstream fixed what each header describes, then port or delete them"
     echo "=== gnome-remote-desktop.sh done (skipped) ==="
     exit 0
 fi
 
-echo "grd major ${GRD_MAJOR} < gdm major ${GDM_MAJOR} -> rebuilding grd ${GDM_MAJOR}.x from Fedora sources"
+if [ "${GRD_MAJOR}" -eq "${GDM_MAJOR}" ]; then
+    echo "grd major ${GRD_MAJOR} matches gdm: no skew left, rebuilding ${GDM_MAJOR}.x only to carry patches/grd-*.patch"
+else
+    echo "grd major ${GRD_MAJOR} < gdm major ${GDM_MAJOR} -> rebuilding grd ${GDM_MAJOR}.x from Fedora sources"
+fi
 
 # --- pick the newest Fedora build of the WANTED major ----------------------
 # Scans kojipkgs version dirs matching "<major>.*" high->low and takes the
@@ -166,18 +177,27 @@ rpm -q --whatprovides 'pkgconfig(fdk-aac)' >/dev/null 2>&1 \
 dnf -y builddep --setopt=install_weak_deps=False "${SRPM}"
 
 # --- unpack, patch, repack --------------------------------------------------
-# We cannot use `rpmbuild --rebuild` any more: the sources need our scale patch
+# We cannot use `rpmbuild --rebuild` any more: the sources need our patches
 # applied before the build. Unpack the SRPM, patch the tree, repack the tarball
 # under its original name so the spec still finds it, then build the spec.
 #
-# THE PATCH (patches/grd-0001-rebuild-virtual-monitor-on-scale-change.patch):
-# mutter latches a virtual monitor's preferred scale only while BUILDING it, so
-# a scale that arrives later -- which is exactly what happens with a client that
-# sends no monitor definitions (MonitorCount=0), where the real DPI only comes
-# over the Display Control channel after the monitor already exists -- is
-# silently dropped and the session stays at 100%. grd already rebuilds on a
-# layout change; the patch makes it treat a scale change the same way. Verified
-# on hardware: session comes up at 2.0 with no client-side /scale-desktop.
+# THE PATCHES (patches/grd-*.patch, applied in name order; each header says what
+# it fixes and what to check before dropping it):
+#
+# grd-0001-rebuild-virtual-monitor-on-scale-change: mutter latches a virtual
+# monitor's preferred scale only while BUILDING it, so a scale that arrives later
+# -- which is exactly what happens with a client that sends no monitor
+# definitions (MonitorCount=0), where the real DPI only comes over the Display
+# Control channel after the monitor already exists -- is silently dropped and the
+# session stays at 100%. grd already rebuilds on a layout change; the patch makes
+# it treat a scale change the same way. Verified on hardware: session comes up at
+# 2.0 with no client-side /scale-desktop.
+#
+# grd-0002-reattach-handover-after-system-daemon-restart: when the --system
+# daemon restarts, an existing Remote Login session's handover daemon can fail to
+# re-attach ("[DaemonHandover] Could not get session id"), and from then on every
+# login to that session is accepted on the greeter and dropped straight back to
+# it. Hit on the workstation 2026-10-26 after a nightly restart.
 TOP="${WORK}/rpmbuild"
 JOBS="$(build_jobs)"
 
@@ -186,15 +206,16 @@ TARBALL="$(ls gnome-remote-desktop-*.tar.xz)"
 SRCDIR="${TARBALL%.tar.xz}"
 tar xf "${TARBALL}"
 
-SCALE_PATCH="${SCRIPT_DIR}/patches/grd-0001-rebuild-virtual-monitor-on-scale-change.patch"
-[ -f "${SCALE_PATCH}" ] || { echo "FATAL: ${SCALE_PATCH} missing"; exit 1; }
-if ! patch -p1 -d "${SRCDIR}" < "${SCALE_PATCH}"; then
-    echo "FATAL: the RDP scale patch no longer applies to gnome-remote-desktop ${GRD_VER}."
-    echo "       Refresh patches/grd-0001-rebuild-virtual-monitor-on-scale-change.patch"
-    echo "       against the new sources, or delete it and this block if upstream fixed it"
-    echo "       (check whether grd rebuilds the virtual monitor when only the scale changes)."
-    exit 1
-fi
+GRD_PATCHES=("${SCRIPT_DIR}"/patches/grd-*.patch)
+[ -f "${GRD_PATCHES[0]}" ] || { echo "FATAL: no patches/grd-*.patch found"; exit 1; }
+for GRD_PATCH in "${GRD_PATCHES[@]}"; do
+    if ! patch -p1 -d "${SRCDIR}" < "${GRD_PATCH}"; then
+        echo "FATAL: $(basename "${GRD_PATCH}") no longer applies to gnome-remote-desktop ${GRD_VER}."
+        echo "       Refresh it against the new sources, or delete it if upstream fixed what"
+        echo "       its header describes."
+        exit 1
+    fi
+done
 
 # Repack under the SAME name so Source0 still resolves.
 rm -f "${TARBALL}"
@@ -204,7 +225,7 @@ install -d "${TOP}/SOURCES" "${TOP}/SPECS"
 cp "${TARBALL}" "${TOP}/SOURCES/"
 # the spec's own Patch0 (gnutls-anontls.patch) and any other packaged sources
 for f in *.patch; do
-    [ "$(basename "${f}")" = "$(basename "${SCALE_PATCH}")" ] && continue
+    case "$(basename "${f}")" in grd-[0-9]*.patch) continue ;; esac
     cp "${f}" "${TOP}/SOURCES/" 2>/dev/null || true
 done
 cp gnome-remote-desktop.spec "${TOP}/SPECS/"
@@ -237,6 +258,10 @@ dnf -y install --setopt=install_weak_deps=False "${GRD_RPM}"
 NEW_MAJOR="$(pkg_major gnome-remote-desktop)"
 [ "${NEW_MAJOR}" = "${GDM_MAJOR}" ] \
     || { echo "FATAL: grd is ${NEW_MAJOR}.x after install, expected ${GDM_MAJOR}.x"; exit 1; }
+# With equal majors the base's own grd can sort at or above our build, and then
+# `dnf install` above is a no-op that leaves the patches out without an error.
+rpm -q --qf '%{RELEASE}\n' gnome-remote-desktop | grep -q "\.${DIST_MARK}\." \
+    || { echo "FATAL: installed grd is $(rpm -q gnome-remote-desktop), not our .${DIST_MARK}. patched build"; exit 1; }
 
 for f in /usr/libexec/gnome-remote-desktop-daemon \
          /usr/bin/grdctl \

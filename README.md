@@ -234,12 +234,25 @@ The additions are kernel-independent and applied to **all five** variants:
   exchange (reported as `ERRINFO_LOGOFF_BY_USER`). NLA/TLS are fine and per-user
   *Desktop Sharing* is unaffected — only the GDM handover breaks. The step
   rebuilds the newest Fedora grd whose **major matches the installed gdm** (Koji
-  SRPM → plain rebuild against el10 libraries; the Fedora spec's `%bcond` already
+  SRPM → rebuild against el10 libraries; the Fedora spec's `%bcond` already
   turns RDP **on** and VNC **off** for `rhel >= 10`, and every BuildRequires
-  exists in appstream/crb/epel) and installs it as `<ver>-<rel>.napanto.el<N>`
-  so its provenance is visible in `rpm -q`. **Self-disabling:** skipped entirely
-  once grd's major catches up with gdm's, at which point the step and its script
-  are dead weight and can be deleted.
+  exists in appstream/crb/epel) with `build_files/patches/grd-*.patch` applied,
+  and installs it as `<ver>-<rel>.napanto.el<N>` so its provenance is visible in
+  `rpm -q` (the build fails if the installed grd is not that build). The patches:
+  - `grd-0001`: rebuild the virtual monitor when only the RDP scale changes, so a
+    client that sends its DPI late still gets a 200% session.
+  - `grd-0002`: re-attach existing Remote Login sessions after the `--system`
+    daemon restarts. Unpatched, the session's handover daemon can lose a startup
+    race and then never find its own session (`[DaemonHandover] Could not get
+    session id`), and every later login is accepted on the greeter and dropped
+    straight back to it. A handover abandoned mid-login also left
+    `HandoverIsWaiting` stuck at true, which blocked the next login the same way.
+
+  **When it stops:** once grd's major catches up with gdm's, the rebuild keeps
+  running only to carry the patches; delete each one as upstream absorbs it, and
+  the step with the last one. A base whose grd is *ahead* of gdm is never
+  downgraded: the step is skipped with a loud warning that the patches are not
+  applied.
 - **VAAPI** (`build_files/amdgpu-vaapi.sh`): el<N> ships **no VA driver at all** --
   appstream/crb/epel, negativo17 and RPM Fusion EL10 have no `mesa-va-drivers`,
   and the distro's own `libgallium` is built without the VA state tracker (no
@@ -332,7 +345,7 @@ build_files/
   kernel_post.sh           # post-common per-flavor fix-up (Fedora llvm-libs swap for perf)
   zfs.sh                   # rebuild OpenZFS (kmod + userspace) against the final kernel
   hid-tmff2.sh             # build the FFB kmod against the now-final kernel
-  gnome-remote-desktop.sh  # rebuild grd to match the base's GDM major (RDP Remote Login)
+  gnome-remote-desktop.sh  # rebuild grd to match the base's GDM major + patches/grd-*.patch (RDP Remote Login)
   amdgpu-vaapi.sh          # AMD's el<N> mesa VA driver (el<N> ships none) -> hardware H.264/HEVC/AV1
   gnome-rounded-blur.sh    # build gi://Blur against this image's mutter (Blur my Shell rounded blur)
   waypipe.sh               # build waypipe from source (el<N> ships 0.8.6, which cannot negotiate)

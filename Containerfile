@@ -161,10 +161,11 @@ RUN --mount=type=cache,target=/var/cache/dnf \
 # CreateRemoteDisplay passing the remote id as an object path "(o)" while gdm 50
 # expects an options dict "a{sv}", so GDM refuses, grd aborts the handover, and
 # EVERY RDP login dies right after the capabilities exchange (the client reports
-# the cancellation as ERRINFO_LOGOFF_BY_USER). Kernel-independent and
-# SELF-DISABLING -- it no-ops as soon as grd's major catches up with gdm's, at
-# which point this step and the script can be deleted. Full story in the script
-# header.
+# the cancellation as ERRINFO_LOGOFF_BY_USER). Also applies
+# build_files/patches/grd-*.patch (late RDP scale; Remote Login sessions that
+# never re-attach after the --system daemon restarts), so it keeps rebuilding
+# after grd's major catches up with gdm's until upstream has those fixes.
+# Kernel-independent. Full story in the script header.
 # ============================================================================
 RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/gnome-remote-desktop.sh
