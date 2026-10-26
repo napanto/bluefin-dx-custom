@@ -224,7 +224,14 @@ WP_VERSION_OUT="$(/usr/bin/waypipe --version)" \
     || { echo "FATAL: built waypipe --version did not run"; exit 1; }
 echo "${WP_VERSION_OUT}"
 
-printf '%s' "${WP_VERSION_OUT}" | head -1 | grep -qx "waypipe ${WAYPIPE_VER}" \
+# Match with here-strings, NOT `printf | head -1 | grep -q`: bash's stdout is
+# line-buffered, so printf writes this multi-line text one line at a time, and
+# a reader that quits early (head -1, grep -q) can close the pipe before the
+# later lines go out. printf then dies of SIGPIPE, pipefail turns that 141 into
+# a failed check, and a CORRECT build is rejected. That happened once on CI
+# (2026-10-14, lts-rt, output "waypipe 0.11.2") and reproduces 4 times in 3000
+# with the pipeline pinned to one CPU.
+grep -qx "waypipe ${WAYPIPE_VER}" <<<"${WP_VERSION_OUT%%$'\n'*}" \
     || { echo "FATAL: built waypipe reports a different version than the tag we checked out (${WAYPIPE_TAG})"; exit 1; }
 
 # lz4/zstd are what the client negotiates by default and dmabuf is the zero-copy
@@ -233,7 +240,7 @@ printf '%s' "${WP_VERSION_OUT}" | head -1 | grep -qx "waypipe ${WAYPIPE_VER}" \
 # avoid. video is asserted OFF so an accidental default-features build (which
 # would need ffmpeg + glslc) is caught here rather than by a linker error.
 for feat in "lz4: true" "zstd: true" "dmabuf: true" "video: false"; do
-    printf '%s' "${WP_VERSION_OUT}" | grep -qx "  ${feat}" \
+    grep -qx "  ${feat}" <<<"${WP_VERSION_OUT}" \
         || { echo "FATAL: built waypipe does not report '${feat}' -- feature selection did not take effect"; exit 1; }
 done
 

@@ -224,6 +224,18 @@ The additions are kernel-independent and applied to **all five** variants:
   (verified absent, not backported), so the package installs but `/dev/ntsync`
   never appears. It **works** on `:lts-hwe` (latest-Fedora), `:lts-vanilla`
   and `:lts-vanilla-rt` (mainline ≥ 6.14).
+- **HP scan plug-in** (`build_files/hplip-plugin.sh`): HP's proprietary HPLIP
+  scan backends (`bb_soapht`, plus `bb_soap`/`bb_marvell`/`bb_escl`) in
+  `/usr/share/hplip/scan/plugins`, `libsane-hpaio`, and a `tmpfiles.d` fragment
+  that seeds `/var/lib/hp/hplip.state`. Without them `hpaio` fails on the Color
+  LaserJet M181fw with a misleading *Error during device I/O* before it ever
+  contacts the printer. The plug-in is version-locked to hplip, so the step
+  fetches the `hplip-<ver>-plugin.run` listed for that exact version in hplip's
+  `plugin.conf` index and **refuses it unless it matches the index checksum**:
+  SHA-1 up to hplip 3.24, SHA-256 from 3.25 on (chosen from the digest length;
+  an unknown length fails the build). The archive is only unpacked, HP's
+  installer never runs. `sane-airscan` (eSCL, in the base) stays the primary
+  scan path; this adds only Lineart mode and the 100 dpi step.
 - **gnome-remote-desktop** (`build_files/gnome-remote-desktop.sh`): the base pulls
   `gdm`/`mutter`/`gnome-shell` from the `c10s-gnome-50` COPR but leaves
   `gnome-remote-desktop` on whatever CentOS AppStream ships (**49.3**), and RDP
@@ -291,8 +303,11 @@ The additions are kernel-independent and applied to **all five** variants:
   dependency on `libmutter-clutter-<API>.so.0` turns a future mutter-major skew
   into a loud dependency error rather than a silent runtime failure. The mutter
   API version is **read off the installed `libmutter-<N>.pc`** (mutter 50 →
-  `libmutter-18`) and patched into `meson.build`, so a mutter 51 base builds
-  without edits. Set `GRB_RPM_OUTDIR` to lift the RPM out of a throwaway
+  `libmutter-18`; mutter 51 names it `libmutter-51`) and patched into
+  `meson.build` for both upstream layouts. Up to v1.0.1 upstream hardcodes `18`.
+  From v1.0.2 it guesses the name from `pkg-config --list-all`, which on this
+  base picks **`libmutter-test-18`**, so the pin overrides that guess too. Set
+  `GRB_RPM_OUTDIR` to lift the RPM out of a throwaway
   container and apply the same library to a running host with
   `rpm-ostree install -A ./gnome-rounded-blur-*.rpm`.
 - **waypipe** (`build_files/waypipe.sh`, built in its **own build stage**):
@@ -345,6 +360,7 @@ build_files/
   kernel_post.sh           # post-common per-flavor fix-up (Fedora llvm-libs swap for perf)
   zfs.sh                   # rebuild OpenZFS (kmod + userspace) against the final kernel
   hid-tmff2.sh             # build the FFB kmod against the now-final kernel
+  hplip-plugin.sh          # HP's proprietary scan plug-in for hpaio (M181fw), checksum-verified
   gnome-remote-desktop.sh  # rebuild grd to match the base's GDM major + patches/grd-*.patch (RDP Remote Login)
   amdgpu-vaapi.sh          # AMD's el<N> mesa VA driver (el<N> ships none) -> hardware H.264/HEVC/AV1
   gnome-rounded-blur.sh    # build gi://Blur against this image's mutter (Blur my Shell rounded blur)

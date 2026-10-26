@@ -53,11 +53,13 @@
 #   path to a single RPM.
 #
 # API VERSION DERIVATION (never hardcoded)
-#   Upstream's meson.build pins `mutter_api_version = '18'` / `libmutter-18`,
-#   which happens to match mutter 50. Rather than trusting that to stay true (and
-#   rather than copying upstream's fragile "major - 32" arithmetic), we read the
-#   API version off the `libmutter-<N>.pc` that mutter-devel actually installed
-#   and rewrite meson.build to it. mutter 51 -> libmutter-19 will then just work.
+#   Upstream's meson.build used to pin `mutter_api_version = '18'` /
+#   `libmutter-18` (mutter 50); since v1.0.2 it guesses the name from
+#   `pkg-config --list-all`, which picks libmutter-test-<N> on this base (see
+#   the rewrite below). Either way we read the API version off the
+#   `libmutter-<N>.pc` that mutter-devel actually installed and rewrite
+#   meson.build to it. That also covers mutter 51, which names its pkg-config
+#   files after the release (libmutter-51) instead of the ABI number.
 #
 # BUILD DEPS
 #   Left installed, like zfs.sh / hid-tmff2.sh / gnome-remote-desktop.sh do --
@@ -83,7 +85,7 @@ echo "=== gnome-rounded-blur.sh: build the gi://Blur library against this image'
 GRB_REPO="https://github.com/kancko/gnome-rounded-blur"
 # Fallback if the GitHub tag query fails (network hiccup / API rate limit). Kept
 # as a PIN, not the primary path, so the step tracks upstream on its own.
-GRB_PIN_TAG="v1.0.1"
+GRB_PIN_TAG="v1.0.2"
 # Release marker -- our build must be distinguishable from a distro one.
 DIST_MARK="napanto"
 
@@ -168,20 +170,35 @@ SRCDIR="gnome-rounded-blur-${GRB_VER}"
 git clone --depth 1 --branch "${GRB_TAG}" "${GRB_REPO}" "${SRCDIR}"
 rm -rf "${SRCDIR}/.git"
 
-# Point meson at THIS image's mutter API. Upstream hardcodes one major at a time
-# (both as `mutter_api_version` and, separately, in the `libmutter-<N>`
-# dependency call), and also floors the version at whatever mutter it was
-# written for -- relax that floor to the mutter we actually have so an image on
-# an older-but-supported mutter still builds.
+# Point meson at THIS image's mutter API. Upstream has had two layouts:
+#   <= v1.0.1  hardcodes one API: `mutter_api_version = '18'` and, separately,
+#              `dependency('libmutter-18')`;
+#   >= v1.0.2  detects it: walks `pkg-config --list-all`, keeps the LAST name
+#              starting with `libmutter-`, then `mutter_api_version =
+#              libmutter_pc.split(...)` and `dependency(libmutter_pc)`.
+# That detection is WRONG here: mutter-devel also ships libmutter-test-<N>.pc,
+# and on el10 with mutter-devel 50.0-4 it is listed after libmutter-18, so
+# upstream would pick "test-18" (checked 2026-10-26). Its clutter/cogl deps are
+# `required: false`, so that would not even fail loudly. Both layouts get the
+# same treatment: whatever the right-hand side of `mutter_api_version =` is
+# becomes our derived API, and the libmutter dependency is rebuilt from it.
+# Upstream also floors the version at whatever mutter it was written for --
+# relax that floor to the mutter we actually have so an image on an
+# older-but-supported mutter still builds.
 sed -i -E \
-    -e "s/mutter_api_version = '[0-9]+'/mutter_api_version = '${MUTTER_API}'/" \
+    -e "s/^mutter_api_version = .*/mutter_api_version = '${MUTTER_API}'/" \
     -e "s/mutter_req = '>= [0-9.]+'/mutter_req = '>= ${MUTTER_MAJOR}.0'/" \
-    -e "s/dependency\('libmutter-[0-9]+'\)/dependency('libmutter-' + mutter_api_version)/" \
+    -e "s/dependency\(('libmutter-[0-9]+'|libmutter_pc)\)/dependency('libmutter-' + mutter_api_version)/" \
     "${SRCDIR}/meson.build"
 grep -q "mutter_api_version = '${MUTTER_API}'" "${SRCDIR}/meson.build" \
     || { echo "FATAL: could not rewrite mutter_api_version in meson.build (upstream layout changed)"; exit 1; }
 grep -q "dependency('libmutter-' + mutter_api_version)" "${SRCDIR}/meson.build" \
     || { echo "FATAL: could not rewrite the libmutter dependency in meson.build (upstream layout changed)"; exit 1; }
+# Any other dependency() still fed by upstream's detection (say, a future
+# `dependency(libmutter_pc, version: ...)`) would bypass the pin above.
+if grep -nE "dependency\([^)]*libmutter_pc" "${SRCDIR}/meson.build"; then
+    echo "FATAL: meson.build still has an unpinned libmutter dependency (upstream layout changed)"; exit 1
+fi
 
 tar czf "${SRCDIR}.tar.gz" "${SRCDIR}"
 
@@ -289,7 +306,9 @@ test -e "/usr/lib64/libblur-effect-1.0.so" \
 SO_REAL="$(readlink -f /usr/lib64/libblur-effect-1.0.so)"
 NEEDED="$(readelf -d "${SO_REAL}" | sed -nE 's/.*\(NEEDED\).*\[(.*)\]/\1/p')"
 printf 'DT_NEEDED of %s:\n%s\n' "${SO_REAL}" "${NEEDED}"
-printf '%s\n' "${NEEDED}" | grep -qE "^libmutter(-[a-z]+)?-${MUTTER_API}\\.so" \
+# (here-string, not printf | grep -q: see waypipe.sh for the SIGPIPE + pipefail
+# race that makes the piped form fail a good build now and then.)
+grep -qE "^libmutter(-[a-z]+)?-${MUTTER_API}\\.so" <<<"${NEEDED}" \
     || { echo "FATAL: ${SO_REAL} records no libmutter*-${MUTTER_API}.so dependency -- it did not link against this image's mutter"; exit 1; }
 # Every mutter soname it names must be THIS API version (a stale build would mix).
 if printf '%s\n' "${NEEDED}" | grep -E '^libmutter' | grep -qvE "^libmutter(-[a-z]+)?-${MUTTER_API}\\.so"; then

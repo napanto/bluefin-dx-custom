@@ -115,9 +115,9 @@ echo "plug-in arch token: ${PLUGIN_ARCH}"
 WORK="$(mktemp -d)"; cd "${WORK}"
 
 # --- resolve + fetch the version-matched plug-in ---------------------------
-# hplip's own index; each [<version>] stanza carries the url and a SHA1. We honour
-# the checksum from the index (this is a downloaded proprietary blob), and fall
-# back to HP's own mirror exactly as hplip's pluginhandler.py does.
+# hplip's own index; each [<version>] stanza carries the url and a checksum. We
+# honour the checksum from the index (this is a downloaded proprietary blob), and
+# fall back to HP's own mirror exactly as hplip's pluginhandler.py does.
 PLUGIN_RUN="hplip-${HPLIP_VER}-plugin.run"
 curl -fsSL --retry 3 --retry-delay 2 -o plugin.conf http://hplip.sf.net/plugin.conf \
     || { echo "FATAL: could not fetch hplip plugin.conf index"; exit 1; }
@@ -126,10 +126,21 @@ curl -fsSL --retry 3 --retry-delay 2 -o plugin.conf http://hplip.sf.net/plugin.c
 # trailing \r first -- without it the section match silently fails and, worse, the
 # url/checksum values come back with an embedded \r.
 PLUGIN_URL="$(awk -v v="[${HPLIP_VER}]" '{sub(/\r$/,"")} $0==v{f=1;next} f&&/^\[/{exit} f&&/^url *=/{sub(/^url *= */,"");print;exit}' plugin.conf)"
-PLUGIN_SHA1="$(awk -v v="[${HPLIP_VER}]" '{sub(/\r$/,"")} $0==v{f=1;next} f&&/^\[/{exit} f&&/^checksum *=/{sub(/^checksum *= */,"");print;exit}' plugin.conf)"
-test -n "${PLUGIN_SHA1}" \
+PLUGIN_SUM="$(awk -v v="[${HPLIP_VER}]" '{sub(/\r$/,"")} $0==v{f=1;next} f&&/^\[/{exit} f&&/^checksum *=/{sub(/^checksum *= */,"");print;exit}' plugin.conf)"
+test -n "${PLUGIN_SUM}" \
     || { echo "FATAL: plugin.conf has no entry for hplip ${HPLIP_VER} -- HP has not published a matching plug-in"; exit 1; }
 echo "plug-in url: ${PLUGIN_URL:-<none, will use fallback>}"
+
+# The index's checksum was SHA-1 (40 hex) up to the 3.24.4 entry and is SHA-256
+# (64 hex) from 3.25.2 on; hplip's pluginhandler.py switched from hashlib.sha1 to
+# hashlib.sha256 with it. Pick the tool from the digest length, the way the
+# index itself tells us. Any other length is a format we do not know: refuse,
+# never skip the check.
+case "${#PLUGIN_SUM}" in
+    40) PLUGIN_SUMTOOL=sha1sum ;;
+    64) PLUGIN_SUMTOOL=sha256sum ;;
+    *) echo "FATAL: plugin.conf checksum for ${HPLIP_VER} is ${#PLUGIN_SUM} chars, neither SHA-1 nor SHA-256 -- index format changed"; exit 1 ;;
+esac
 
 if [ -n "${PLUGIN_URL}" ]; then
     curl -fsSL --retry 3 --retry-delay 2 -o "${PLUGIN_RUN}" "${PLUGIN_URL}" || rm -f "${PLUGIN_RUN}"
@@ -141,9 +152,9 @@ if [ ! -s "${PLUGIN_RUN}" ]; then
         || { echo "FATAL: could not download ${PLUGIN_RUN} from either location"; exit 1; }
 fi
 
-echo "${PLUGIN_SHA1}  ${PLUGIN_RUN}" > plugin.sha1
-sha1sum -c plugin.sha1 \
-    || { echo "FATAL: ${PLUGIN_RUN} failed its plugin.conf SHA1 -- refusing to install"; exit 1; }
+echo "${PLUGIN_SUM}  ${PLUGIN_RUN}" > plugin.sum
+"${PLUGIN_SUMTOOL}" -c plugin.sum \
+    || { echo "FATAL: ${PLUGIN_RUN} failed its plugin.conf checksum (${PLUGIN_SUMTOOL}) -- refusing to install"; exit 1; }
 
 # Makeself archive. --noexec: unpack ONLY, never run HP's bundled installer --
 # it shells out through an su/sudo auth wrapper (class-driver=no), and its
