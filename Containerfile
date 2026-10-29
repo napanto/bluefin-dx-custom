@@ -202,23 +202,24 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/gnome-rounded-blur.sh
 
 # ============================================================================
-# STEP 2g: UUPD GREETER FIX -- stop uupd's Flatpak module from failing every
-# night on GDM's greeter. uupd enumerates logged-in users from logind and maps
-# each UID back to a name with Go's os/user; the shipped uupd is a STATICALLY
-# linked (cgo-less) binary, so that lookup reads /etc/passwd and nothing else,
-# while gdm 50 runs its greeter as a dynamic systemd-userdb user that lives only
-# in GDM's own varlink service. The lookup fails, uupd records a module failure
-# with empty output, and every run ends in a false "Some System Updates Failed"
-# even though all the real updates succeeded. Adding the greeter to /etc/passwd
-# does NOT work (GDM skips UIDs/names it finds in NSS and allocates the next
-# suffixed one instead), so the module is disabled and its work is done by a
-# wrapper that only addresses users `getent -s files passwd` can resolve --
-# exactly the set uupd itself can address. Kernel-independent and
-# SELF-DISABLING: it no-ops as soon as the base ships a cgo-enabled uupd, whose
-# os/user goes through NSS. Full story in the script header.
+# STEP 2g: UUPD FLATPAK WRAPPER -- uupd's Flatpak module is disabled and its
+# work done by /usr/libexec/uupd-flatpak-wrapper, because the stock module ends
+# nights in "Some System Updates Failed" for three reasons that are not broken
+# updates: (1) it maps logind's UIDs back to names with a cgo-less os/user that
+# reads only /etc/passwd, so GDM 50's dynamic systemd-userdb greeter fails the
+# lookup (adding it to /etc/passwd does NOT work: GDM then allocates the next
+# suffixed name); (2) a vendor rolling a remote BACK (GeForceNOW, 2026-10) makes
+# flatpak refuse the downgrade, and --noninteractive aborts the whole system
+# transaction on that first error, leaving every ref behind it un-updated;
+# (3) the per-user step lacks --user and re-tries system refs it may not deploy.
+# The wrapper updates only users `getent -s files passwd` resolves, follows a
+# rollback down to the remote's head for FOLLOW_ROLLBACKS remotes (GeForceNOW) or
+# holds the ref for that run with `flatpak mask` elsewhere, then goes again, and
+# passes --user. Kernel-independent and always applied. Full story in the script
+# header.
 # ============================================================================
 RUN --mount=type=cache,target=/var/cache/dnf \
-    /tmp/build_files/uupd-greeter-fix.sh
+    /tmp/build_files/uupd-flatpak.sh
 
 # ============================================================================
 # STEP 2h: WAYPIPE -- take the binary built in the waypipe-build stage above.

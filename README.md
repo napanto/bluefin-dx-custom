@@ -332,6 +332,44 @@ The additions are kernel-independent and applied to **all five** variants:
   releases float freely but `WAYPIPE_SERIES` must be bumped when the client's
   waypipe moves to a new minor. A skew produces **no error message**, only a
   session with no `WAYLAND_DISPLAY`.
+- **uupd Flatpak wrapper** (`build_files/uupd-flatpak.sh`): uupd runs with
+  `--disable-module-flatpak` and `/usr/libexec/uupd-flatpak-wrapper` does the
+  Flatpak half (drop-in `uupd.service.d/50-flatpak-wrapper.conf`), because the
+  stock module ends nights in *Some System Updates Failed* for three reasons
+  that are not broken updates:
+  - **GDM's greeter.** uupd maps logind's UIDs back to names with a cgo-less Go
+    `os/user` that reads only `/etc/passwd`; GDM 50's greeter is a dynamic
+    systemd-userdb user, so the lookup fails and the module "fails" with empty
+    output. The wrapper only addresses users `getent -s files passwd` resolves.
+  - **A remote rolled back by its vendor.** NVIDIA's GeForceNOW remote has twice
+    (2026-10-02..05, 10-29) moved its head back to a commit *older* than the
+    installed one. flatpak rightly refuses the downgrade (`Update is older than
+    current version`), but `--noninteractive` then **aborts the whole system
+    transaction**, so every ref queued behind it (Inkscape, Signal, Wine, …)
+    stays un-updated night after night. A run whose only error is that refusal
+    is never reported as a failure. For remotes in the wrapper's
+    `FOLLOW_ROLLBACKS` (today only `GeForceNOW`) the installed build **tracks the
+    remote's head both ways**: the wrapper deploys exactly that head with
+    `flatpak update --commit=<head> <ref>` (flatpak's own downgrade path), then
+    updates the rest; when the vendor moves forward again, the next night updates
+    normally. Every other remote keeps flatpak's downgrade protection (it stops a
+    compromised mirror from replaying an old, vulnerable build): the ref is
+    **held for that run only** with `flatpak mask`, the rest updates, and the
+    mask is removed on exit (also on SIGTERM; holds are recorded in
+    `/var/lib/uupd-flatpak-wrapper/holds` and released at the start of the next
+    run if a run dies mid-way). The next night checks again, so a held ref
+    updates as soon as its remote publishes anything newer than what is
+    installed. The journal says `following the rollback of <ref>` or
+    `holding <ref>`; any other error is still a failure with the usual
+    notification. To follow another vendor's rollbacks, add its remote name to
+    `FOLLOW_ROLLBACKS`.
+  - **The per-user step touching the system installation.** uupd's
+    `pkexec -u <user> flatpak update -y` has no `--user`, so it retried whatever
+    the system step left behind and failed with *Deploy not allowed for user*.
+    The wrapper passes `--user`.
+
+  Always applied, whatever way uupd is linked; debug a night with
+  `journalctl -u uupd.service -b | grep uupd-flatpak-wrapper`.
 - **ZFS** (`build_files/zfs.sh`): OpenZFS rebuilt from source against the variant's
   kernel where the base `kmod-zfs` no longer matches (see *Caveats* above).
 - **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
@@ -365,6 +403,7 @@ build_files/
   amdgpu-vaapi.sh          # AMD's el<N> mesa VA driver (el<N> ships none) -> hardware H.264/HEVC/AV1
   gnome-rounded-blur.sh    # build gi://Blur against this image's mutter (Blur my Shell rounded blur)
   waypipe.sh               # build waypipe from source (el<N> ships 0.8.6, which cannot negotiate)
+  uupd-flatpak.sh          # uupd's Flatpak half in a wrapper: greeter skip, rollback hold, --user
 files/udev/                # udev rules COPY'd for all variants
 files/dx/                  # dx system files (VS Code skel settings, docker-group hook)
 .github/workflows/build.yml  # Resolve base (amd64 digest) + matrix over the 5

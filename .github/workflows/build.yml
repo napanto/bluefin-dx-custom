@@ -447,29 +447,20 @@ jobs:
               echo "ZFS absent for ${FLAVOR} (feasibility-gated; zfs_require=0)"
             fi
 
-            # uupd greeter fix (build_files/uupd-greeter-fix.sh): uupd must
-            # EITHER be routed through the wrapper (statically linked uupd, whose
-            # cgo-less os/user cannot resolve GDM'"'"'s systemd-userdb greeter user)
-            # OR be left completely stock (cgo-enabled uupd resolves it via NSS).
-            # A half-applied state -- wrapper without drop-in, or a drop-in that
-            # forgot --disable-module-flatpak -- would silently stop updating
-            # Flatpaks, so assert the pair.
-            uupd_dropin="/usr/lib/systemd/system/uupd.service.d/50-skip-userdb-only-users.conf"
-            if ldd /usr/bin/uupd >/dev/null 2>&1; then
-              if [ -e /usr/libexec/uupd-flatpak-wrapper ] || [ -e "$uupd_dropin" ]; then
-                echo "uupd is cgo-enabled but the greeter fix was applied anyway"; exit 1
-              fi
-              echo "uupd greeter fix: self-disabled (uupd is dynamically linked, os/user uses NSS)"
-            else
-              [ -x /usr/libexec/uupd-flatpak-wrapper ] \
-                || { echo "MISSING /usr/libexec/uupd-flatpak-wrapper"; exit 1; }
-              [ -f "$uupd_dropin" ] || { echo "MISSING uupd greeter drop-in"; exit 1; }
-              grep -q "^ExecStart=/usr/libexec/uupd-flatpak-wrapper .*--disable-module-flatpak\$" "$uupd_dropin" \
-                || { echo "uupd drop-in does not route through the wrapper with the Flatpak module off"; exit 1; }
-              bash -n /usr/libexec/uupd-flatpak-wrapper \
-                || { echo "uupd wrapper is not valid bash"; exit 1; }
-              echo "uupd greeter fix: applied (Flatpak module -> /usr/libexec/uupd-flatpak-wrapper)"
-            fi
+            # uupd Flatpak wrapper (build_files/uupd-flatpak.sh): always applied,
+            # whatever way uupd is linked. A half-applied state -- wrapper without
+            # drop-in, or a drop-in that forgot --disable-module-flatpak -- would
+            # silently stop updating Flatpaks (or run the stock module with its
+            # rollback abort), so assert the pair.
+            uupd_dropin="/usr/lib/systemd/system/uupd.service.d/50-flatpak-wrapper.conf"
+            [ -x /usr/libexec/uupd-flatpak-wrapper ] \
+              || { echo "MISSING /usr/libexec/uupd-flatpak-wrapper"; exit 1; }
+            [ -f "$uupd_dropin" ] || { echo "MISSING uupd wrapper drop-in"; exit 1; }
+            grep -q "^ExecStart=/usr/libexec/uupd-flatpak-wrapper .*--disable-module-flatpak\$" "$uupd_dropin" \
+              || { echo "uupd drop-in does not route through the wrapper with the Flatpak module off"; exit 1; }
+            bash -n /usr/libexec/uupd-flatpak-wrapper \
+              || { echo "uupd wrapper is not valid bash"; exit 1; }
+            echo "uupd Flatpak wrapper: applied (Flatpak module -> /usr/libexec/uupd-flatpak-wrapper)"
 
             echo "Verified ${FLAVOR}: kernel ${KVER}, perf OK, hid-tmff2 vermagic OK, ntsync drop-in OK, rules present, xauth + waypipe ${wp} OK"
           '
