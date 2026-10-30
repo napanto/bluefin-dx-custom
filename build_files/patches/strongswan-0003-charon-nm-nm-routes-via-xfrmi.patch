@@ -1,0 +1,62 @@
+charon-nm: let NM route via the XFRM interface when charon does not.
+
+charon-nm routes through its own table 210, whose rule is consulted before the
+main table, and tells NM NEVER_DEFAULT so NM keeps its hands off. With a full
+tunnel (remote TS 0.0.0.0/0) that table's default route then also captures the
+LAN, other VPNs' routes (another tunnel's) and everything else NM
+installed more specifically, and the VPN's DNS server never becomes the default
+resolver, as NM believes the VPN carries no default route.
+
+If routes via XFRM interfaces are disabled (charon-nm.plugins.kernel-netlink.
+install_routes_xfrmi = no) while an XFRM interface is in use, stop claiming
+NEVER_DEFAULT: NM then routes via the interface in the main table according to
+the connection's IP settings, exactly as for other VPN plugins (ipv4.never-
+default, ipv4.routes, metrics, gateway host route), and longest-prefix
+routes elsewhere keep working. Defaults are unchanged.
+
+diff -ruN a/src/charon-nm/nm/nm_service.c b/src/charon-nm/nm/nm_service.c
+--- a/src/charon-nm/nm/nm_service.c	2026-10-30 01:21:48.188720368 +0100
++++ b/src/charon-nm/nm/nm_service.c	2026-10-30 01:21:21.773781463 +0100
+@@ -212,6 +212,14 @@
+ 	enumerator_t *enumerator;
+ 	host_t *me, *other, *vip4 = NULL, *vip6 = NULL;
+ 	nm_handler_t *handler;
++	bool own_routes;
++
++	/* we route via our own routing table, unless routes via XFRM interface are
++	 * disabled while we use one, in which case NM routes via the interface
++	 * according to the connection's IP settings (e.g. ipv4.never-default) */
++	own_routes = !priv->xfrmi || lib->settings->get_bool(lib->settings,
++					"%s.plugins.kernel-netlink.install_routes_xfrmi", TRUE,
++					lib->ns);
+ 
+ 	g_variant_builder_init (&builder, G_VARIANT_TYPE_VARDICT);
+ 	g_variant_builder_init (&ip4builder, G_VARIANT_TYPE_VARDICT);
+@@ -289,8 +297,11 @@
+ 		/* prevent NM from changing the default route, as we set our own routes
+ 		 * in a separate routing table
+ 		 */
+-		g_variant_builder_add (&ip4builder, "{sv}", NM_VPN_PLUGIN_IP4_CONFIG_NEVER_DEFAULT,
+-							   g_variant_new_boolean (TRUE));
++		if (own_routes)
++		{
++			g_variant_builder_add (&ip4builder, "{sv}", NM_VPN_PLUGIN_IP4_CONFIG_NEVER_DEFAULT,
++								   g_variant_new_boolean (TRUE));
++		}
+ 	}
+ 
+ 	if (vip6)
+@@ -303,8 +314,11 @@
+ 							   handler_to_variant(handler, "aay", INTERNAL_IP6_DNS));
+ 		/* NM_VPN_PLUGIN_IP6_CONFIG_NBNS is not defined */
+ 
+-		g_variant_builder_add (&ip6builder, "{sv}", NM_VPN_PLUGIN_IP6_CONFIG_NEVER_DEFAULT,
+-							   g_variant_new_boolean (TRUE));
++		if (own_routes)
++		{
++			g_variant_builder_add (&ip6builder, "{sv}", NM_VPN_PLUGIN_IP6_CONFIG_NEVER_DEFAULT,
++								   g_variant_new_boolean (TRUE));
++		}
+ 	}
+ 
+ 	ip4config = g_variant_builder_end (&ip4builder);

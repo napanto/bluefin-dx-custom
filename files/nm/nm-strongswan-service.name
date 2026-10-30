@@ -1,0 +1,8 @@
+# NetworkManager <-> charon-nm (strongswan-charon-nm). EPEL has no
+# NetworkManager-strongswan, so only the service part is registered: no GNOME
+# editor/auth-dialog, profiles are managed with nmcli and store their secrets.
+[VPN Connection]
+name=strongswan
+service=org.freedesktop.NetworkManager.strongswan
+program=/usr/libexec/strongswan/charon-nm
+supports-multiple-connections=false

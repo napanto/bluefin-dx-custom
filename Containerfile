@@ -244,6 +244,23 @@ RUN set -eux; \
     /usr/bin/waypipe --version
 
 # ============================================================================
+# STEP 2i: STRONGSWAN -- rebuild the repos' (EPEL's) strongSwan with
+# build_files/patches/strongswan-*.patch and install it + charon-nm, so
+# NetworkManager can drive a FortiGate IKEv2 VPN: a gateway
+# that authenticates itself with a group PSK and the user with EAP-TTLS/PAP
+# (FortiClient eap_method=2, LDAP users). Stock strongSwan has no TTLS inner
+# PAP, and its charon-nm can neither pair an EAP client with a PSK gateway nor
+# leave routing to NM. The two files below register charon-nm with NM (EPEL has
+# no NetworkManager-strongswan) and switch the patched behaviour on for
+# charon-nm. The profile with the secrets is host state, never in the image.
+# Kernel-independent. Full story in the script header.
+# ============================================================================
+RUN --mount=type=cache,target=/var/cache/dnf \
+    /tmp/build_files/strongswan.sh
+COPY files/nm/nm-strongswan-service.name        /usr/lib/NetworkManager/VPN/nm-strongswan-service.name
+COPY files/strongswan/charon-nm-fortigate.conf   /etc/strongswan/strongswan.d/charon-nm-fortigate.conf
+
+# ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.
 # (hwe/vanilla*: swap llvm-libs to fc<latest> LAST -- after bcc dragged in el<N>
 #  llvm -- so the Fedora perf links its LLVM symbol set and actually runs. No-op

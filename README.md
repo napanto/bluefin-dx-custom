@@ -370,6 +370,12 @@ The additions are kernel-independent and applied to **all five** variants:
 
   Always applied, whatever way uupd is linked; debug a night with
   `journalctl -u uupd.service -b | grep uupd-flatpak-wrapper`.
+- **strongSwan for the FortiGate VPN** (`build_files/strongswan.sh` +
+  `files/nm/` + `files/strongswan/`): EPEL's strongSwan rebuilt with
+  `build_files/patches/strongswan-*.patch` and installed with `charon-nm` as
+  `<ver>-<rel>.napanto.el<N>`, so NetworkManager can connect to a
+  FortiGate IKEv2 VPN — see [its section](#fortigate-ikev2-vpn-strongswan--networkmanager)
+  below for why stock strongSwan cannot, and how to set up the profile.
 - **ZFS** (`build_files/zfs.sh`): OpenZFS rebuilt from source against the variant's
   kernel where the base `kmod-zfs` no longer matches (see *Caveats* above).
 - **hid-tmff2** (`build_files/hid-tmff2.sh`): the out-of-tree Thrustmaster T300RS
@@ -404,8 +410,12 @@ build_files/
   gnome-rounded-blur.sh    # build gi://Blur against this image's mutter (Blur my Shell rounded blur)
   waypipe.sh               # build waypipe from source (el<N> ships 0.8.6, which cannot negotiate)
   uupd-flatpak.sh          # uupd's Flatpak half in a wrapper: greeter skip, rollback hold, --user
+  strongswan.sh            # rebuild EPEL strongSwan + patches/strongswan-*.patch, install charon-nm
+  patches/                 # grd-*.patch, strongswan-*.patch (each header says what it fixes)
 files/udev/                # udev rules COPY'd for all variants
 files/dx/                  # dx system files (VS Code skel settings, docker-group hook)
+files/nm/                  # NM VPN service file registering charon-nm (no NetworkManager-strongswan in EPEL)
+files/strongswan/          # charon-nm settings that switch the patched behaviour on
 .github/workflows/build.yml  # Resolve base (amd64 digest) + matrix over the 5
                              #   {tag, flavor, zfs_require}
 ```
@@ -583,6 +593,26 @@ race the in-tree driver).
 | `99-thrustmaster-wheel-perms.rules` | Oversteer perms — `chmod 666` the `tmff2` sysfs tuning attrs (`DRIVER=="tmff2"`) | `files/udev/` (from `berarma/oversteer`) |
 | `99-thrustmaster-uaccess.rules` | hidraw `uaccess` for Proton / Steam Input | `files/udev/` |
 | `99-cie-acr122u.rules` | ACR122U CIE reader: no-autosuspend + `uaccess` (pairs with `pcsc-lite-acsccid`) | `files/udev/` |
+
+---
+
+## FortiGate IKEv2 VPN (strongSwan + NetworkManager)
+
+Some FortiGate dial-up gateways authenticate themselves with a **group pre-shared
+key** and then the user with **EAP-TTLS whose inner method is PAP** (FortiClient
+`eap_method=2`). Stock strongSwan falls short in three places, one patch each
+(`build_files/patches/`, the header of each explains it):
+
+| Patch | What it adds | Switched on by |
+| --- | --- | --- |
+| `strongswan-0001` | EAP-TTLS **client** phase 2 **PAP** | `<daemon>.plugins.eap-ttls.phase2_pap = yes` |
+| `strongswan-0002` | `charon-nm`: gateway authenticated by **PSK** while the client uses EAP, a forced EAP method, and the TTLS server identity to require | `server-auth=psk`, `eap-method=ttls`, `aaa-identity` in the profile's `vpn.data` |
+| `strongswan-0003` | `charon-nm`: let **NM route** via the XFRM interface instead of charon-nm's own table 210 | `charon-nm.plugins.kernel-netlink.install_routes_xfrmi = no` |
+
+`files/strongswan/charon-nm-fortigate.conf` sets both `charon-nm` switches.
+`files/nm/nm-strongswan-service.name` registers `charon-nm` with NetworkManager
+(EPEL has no `NetworkManager-strongswan`). The connection profile, with its secrets,
+is host state and never part of the image.
 
 ---
 

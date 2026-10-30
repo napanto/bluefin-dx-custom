@@ -1,0 +1,356 @@
+EAP-TTLS client: authenticate with PAP in phase 2 (charon.plugins.eap-ttls.phase2_pap).
+
+strongSwan's EAP-TTLS peer can only answer a tunneled EAP method. Servers that
+check passwords against a directory (LDAP needs the cleartext password for its
+bind) want TTLS with inner PAP instead (RFC 5281, 11.2.5): right after the TLS
+handshake the client sends User-Name and User-Password AVPs, and the server
+answers with an outer EAP-Success/Failure. A FortiGate
+(FortiClient eap_method=2) is such a server; MSCHAPv2 and GTC are offered but
+always fail there, TTLS/PAP succeeds (verified 2026-10-30).
+
+With phase2_pap = yes the peer sends the EAP identity and its EAP secret as PAP
+AVPs, the password zero-padded to a multiple of 16 octets as wpa_supplicant
+(and so FortiClient) does. Tunneled AVPs the server may send before the
+result (Reply-Message) are logged and need no answer; a tunneled EAP request
+fails the method, since the server then wants EAP, not PAP. The AVP helper
+learns to build and parse AVPs other than EAP-Message for this. Server side is
+unchanged. The password only leaves after the TLS server certificate verified:
+an untrusted chain aborts the handshake with an alert first.
+
+diff -ruN a/conf/plugins/eap-ttls.conf b/conf/plugins/eap-ttls.conf
+--- a/conf/plugins/eap-ttls.conf	2025-11-09 18:19:25.000000000 +0100
++++ b/conf/plugins/eap-ttls.conf	2026-10-30 01:21:47.760630855 +0100
+@@ -16,6 +16,9 @@
+     # Phase2 EAP client authentication method.
+     # phase2_method = md5
+ 
++    # Authenticate with PAP in phase2 as client.
++    # phase2_pap = no
++
+     # Phase2 EAP Identity request piggybacked by server onto TLS Finished
+     # message.
+     # phase2_piggyback = no
+diff -ruN a/conf/plugins/eap-ttls.opt b/conf/plugins/eap-ttls.opt
+--- a/conf/plugins/eap-ttls.opt	2025-11-07 20:05:36.000000000 +0100
++++ b/conf/plugins/eap-ttls.opt	2026-10-30 01:21:47.760748596 +0100
+@@ -10,6 +10,14 @@
+ charon.plugins.eap-ttls.phase2_method = md5
+ 	Phase2 EAP client authentication method.
+ 
++charon.plugins.eap-ttls.phase2_pap = no
++	Authenticate with PAP in phase2 as client.
++
++	As EAP-TTLS client, send the EAP identity and its EAP secret as PAP
++	User-Name and User-Password AVPs (RFC 5281, section 11.2.5) right after the
++	TLS handshake, instead of answering a tunneled EAP method. Required by
++	servers that verify the password against a directory (e.g. LDAP).
++
+ charon.plugins.eap-ttls.phase2_piggyback = no
+ 	Phase2 EAP Identity request piggybacked by server onto TLS Finished message.
+ 
+diff -ruN a/src/libcharon/plugins/eap_ttls/eap_ttls_avp.c b/src/libcharon/plugins/eap_ttls/eap_ttls_avp.c
+--- a/src/libcharon/plugins/eap_ttls/eap_ttls_avp.c	2026-03-23 13:39:40.000000000 +0100
++++ b/src/libcharon/plugins/eap_ttls/eap_ttls_avp.c	2026-10-30 01:21:47.760864187 +0100
+@@ -18,7 +18,6 @@
+ 
+ #include <utils/debug.h>
+ 
+-#define AVP_EAP_MESSAGE		79
+ #define AVP_HEADER_LEN		 8
+ 
+ typedef struct private_eap_ttls_avp_t private_eap_ttls_avp_t;
+@@ -52,10 +51,16 @@
+ 	 * Size of AVP data
+ 	 */
+ 	size_t data_len;
++
++	/**
++	 * Code of the AVP currently being processed
++	 */
++	uint32_t code;
+ };
+ 
+-METHOD(eap_ttls_avp_t, build, void,
+-	private_eap_ttls_avp_t *this, bio_writer_t *writer, chunk_t data)
++METHOD(eap_ttls_avp_t, build_avp, void,
++	private_eap_ttls_avp_t *this, bio_writer_t *writer, uint32_t code,
++	chunk_t data)
+ {
+ 	char zero_padding[] = { 0x00, 0x00, 0x00 };
+ 	chunk_t   avp_padding;
+@@ -66,15 +71,22 @@
+ 	avp_len = 8 + data.len;
+ 	avp_padding = chunk_create(zero_padding, (4 - data.len) % 4);
+ 
+-	writer->write_uint32(writer, AVP_EAP_MESSAGE);
++	writer->write_uint32(writer, code);
+ 	writer->write_uint8(writer, avp_flags);
+ 	writer->write_uint24(writer, avp_len);
+ 	writer->write_data(writer, data);
+ 	writer->write_data(writer, avp_padding);
+ }
+ 
+-METHOD(eap_ttls_avp_t, process, status_t,
+-	private_eap_ttls_avp_t* this, bio_reader_t *reader, chunk_t *data)
++METHOD(eap_ttls_avp_t, build, void,
++	private_eap_ttls_avp_t *this, bio_writer_t *writer, chunk_t data)
++{
++	build_avp(this, writer, AVP_EAP_MESSAGE, data);
++}
++
++METHOD(eap_ttls_avp_t, process_avp, status_t,
++	private_eap_ttls_avp_t* this, bio_reader_t *reader, uint32_t *code,
++	chunk_t *data)
+ {
+ 	size_t len;
+ 	chunk_t buf;
+@@ -124,11 +136,7 @@
+ 			DBG1(DBG_IKE, "received invalid AVP header");
+ 			return FAILED;
+ 		}
+- 		if (avp_code != AVP_EAP_MESSAGE)
+-		{
+-			DBG1(DBG_IKE, "expected AVP_EAP_MESSAGE but received %u", avp_code);
+-			return FAILED;
+-		}
++		this->code = avp_code;
+ 		this->process_header = FALSE;
+ 		this->data_len = avp_len - AVP_HEADER_LEN;
+ 		this->input = chunk_alloc(this->data_len + (4 - avp_len) % 4);
+@@ -147,6 +155,7 @@
+ 		return NEED_MORE;
+ 	}
+ 
++	*code = this->code;
+ 	*data = this->input;
+ 	data->len = this->data_len;
+ 
+@@ -158,6 +167,22 @@
+ 	return SUCCESS;
+ }
+ 
++METHOD(eap_ttls_avp_t, process, status_t,
++	private_eap_ttls_avp_t* this, bio_reader_t *reader, chunk_t *data)
++{
++	uint32_t code;
++	status_t status;
++
++	status = process_avp(this, reader, &code, data);
++	if (status == SUCCESS && code != AVP_EAP_MESSAGE)
++	{
++		DBG1(DBG_IKE, "expected AVP_EAP_MESSAGE but received %u", code);
++		chunk_free(data);
++		return FAILED;
++	}
++	return status;
++}
++
+ METHOD(eap_ttls_avp_t, destroy, void,
+ 	private_eap_ttls_avp_t *this)
+ {
+@@ -175,7 +200,9 @@
+ 	INIT(this,
+ 		.public= {
+ 			.process = _process,
++			.process_avp = _process_avp,
+ 			.build = _build,
++			.build_avp = _build_avp,
+ 			.destroy = _destroy,
+ 		},
+ 		.input = chunk_empty,
+diff -ruN a/src/libcharon/plugins/eap_ttls/eap_ttls_avp.h b/src/libcharon/plugins/eap_ttls/eap_ttls_avp.h
+--- a/src/libcharon/plugins/eap_ttls/eap_ttls_avp.h	2025-11-07 20:05:36.000000000 +0100
++++ b/src/libcharon/plugins/eap_ttls/eap_ttls_avp.h	2026-10-30 01:21:47.760968288 +0100
+@@ -30,6 +30,14 @@
+ #include <bio/bio_writer.h>
+ 
+ /**
++ * RADIUS/Diameter attribute codes used as EAP-TTLS AVPs (RFC 5281)
++ */
++#define AVP_USER_NAME			 1
++#define AVP_USER_PASSWORD		 2
++#define AVP_REPLY_MESSAGE		18
++#define AVP_EAP_MESSAGE			79
++
++/**
+  * EAP-TTLS Attribute-Value Pair (AVP) handler.
+  */
+ struct eap_ttls_avp_t {
+@@ -48,6 +56,20 @@
+ 						chunk_t *data);
+ 
+ 	/**
++	 * Process a received EAP-TTLS AVP of any type.
++	 *
++	 * @param reader	TLS data buffer
++	 * @param code		AVP code of the received AVP
++	 * @param data		received AVP data
++	 * @return
++	 *					- SUCCESS if AVP processing succeeded
++	 *					- FAILED if AVP processing failed
++	 *					- NEED_MORE if another invocation of process/build needed
++	 */
++	status_t (*process_avp)(eap_ttls_avp_t *this, bio_reader_t *reader,
++							uint32_t *code, chunk_t *data);
++
++	/**
+ 	 * Build EAP-TTLS EAP Message AVP to send out.
+ 	 *
+ 	 * @param writer	TLS data buffer to write to
+@@ -56,6 +78,16 @@
+ 	void (*build)(eap_ttls_avp_t *this, bio_writer_t *writer, chunk_t data);
+ 
+ 	/**
++	 * Build a mandatory EAP-TTLS AVP of any type to send out.
++	 *
++	 * @param writer	TLS data buffer to write to
++	 * @param code		AVP code
++	 * @param data		AVP data
++	 */
++	void (*build_avp)(eap_ttls_avp_t *this, bio_writer_t *writer,
++					  uint32_t code, chunk_t data);
++
++	/**
+ 	 * Destroy a eap_ttls_application_t.
+ 	 */
+ 	void (*destroy)(eap_ttls_avp_t *this);
+diff -ruN a/src/libcharon/plugins/eap_ttls/eap_ttls_peer.c b/src/libcharon/plugins/eap_ttls/eap_ttls_peer.c
+--- a/src/libcharon/plugins/eap_ttls/eap_ttls_peer.c	2025-11-07 20:05:36.000000000 +0100
++++ b/src/libcharon/plugins/eap_ttls/eap_ttls_peer.c	2026-10-30 01:21:47.761077220 +0100
+@@ -50,6 +50,11 @@
+ 	bool start_phase2;
+ 
+ 	/**
++	 * Authenticate with PAP instead of a tunneled EAP method in phase 2
++	 */
++	bool pap;
++
++	/**
+      * Current phase 2 EAP method
+ 	 */
+ 	eap_method_t *method;
+@@ -65,6 +70,83 @@
+ 	eap_ttls_avp_t *avp;
+ };
+ 
++/**
++ * Process AVPs received after phase 2 PAP authentication. The server reports
++ * the result with an outer EAP-Success/Failure, but may tunnel AVPs such as a
++ * Reply-Message before that, none of which needs an answer.
++ */
++static status_t process_pap(private_eap_ttls_peer_t *this,
++							bio_reader_t *reader)
++{
++	chunk_t data;
++	uint32_t code;
++
++	switch (this->avp->process_avp(this->avp, reader, &code, &data))
++	{
++		case SUCCESS:
++			break;
++		case NEED_MORE:
++			DBG1(DBG_IKE, "need more AVP data");
++			return NEED_MORE;
++		case FAILED:
++		default:
++			return FAILED;
++	}
++	switch (code)
++	{
++		case AVP_REPLY_MESSAGE:
++			DBG1(DBG_IKE, "received tunneled EAP-TTLS Reply-Message '%.*s'",
++				 (int)data.len, data.ptr);
++			break;
++		case AVP_EAP_MESSAGE:
++			DBG1(DBG_IKE, "server requested a tunneled EAP method, but phase2 "
++				 "PAP is configured");
++			chunk_free(&data);
++			return FAILED;
++		default:
++			DBG1(DBG_IKE, "ignoring tunneled EAP-TTLS AVP %u", code);
++			break;
++	}
++	chunk_free(&data);
++	return NEED_MORE;
++}
++
++/**
++ * Build the phase 2 PAP User-Name and User-Password AVPs (RFC 5281, 11.2.5)
++ */
++static bool build_pap(private_eap_ttls_peer_t *this, bio_writer_t *writer)
++{
++	shared_key_t *shared;
++	chunk_t password, padded;
++	size_t pad;
++
++	shared = lib->credmgr->get_shared(lib->credmgr, SHARED_EAP,
++									  this->peer, this->server);
++	if (!shared)
++	{
++		DBG1(DBG_IKE, "no EAP key found for '%Y' - '%Y'",
++			 this->peer, this->server);
++		return FALSE;
++	}
++	password = shared->get_key(shared);
++
++	/* the TLS tunnel protects the cleartext password, which is padded with
++	 * zeros to a multiple of 16 octets to hide its length (as wpa_supplicant
++	 * does) */
++	pad = password.len ? (16 - password.len % 16) % 16 : 16;
++	padded = chunk_alloc(password.len + pad);
++	memcpy(padded.ptr, password.ptr, password.len);
++	memset(padded.ptr + password.len, 0, pad);
++	shared->destroy(shared);
++
++	DBG1(DBG_IKE, "sending tunneled EAP-TTLS PAP AVPs for '%Y'", this->peer);
++	this->avp->build_avp(this->avp, writer, AVP_USER_NAME,
++						 this->peer->get_encoding(this->peer));
++	this->avp->build_avp(this->avp, writer, AVP_USER_PASSWORD, padded);
++	chunk_clear(&padded);
++	return TRUE;
++}
++
+ METHOD(tls_application_t, process, status_t,
+ 	private_eap_ttls_peer_t *this, bio_reader_t *reader)
+ {
+@@ -81,6 +163,11 @@
+ 	size_t eap_pos = 0;
+ 	bool concatenated DBG_UNUSED = FALSE;
+ 
++	if (this->pap)
++	{
++		return process_pap(this, reader);
++	}
++
+ 	do
+ 	{
+ 		status = this->avp->process(this->avp, reader, &avp_data);
+@@ -240,6 +327,19 @@
+ {
+ 	chunk_t data;
+ 
++	if (this->pap)
++	{
++		if (this->start_phase2)
++		{
++			this->start_phase2 = FALSE;
++			if (!build_pap(this, writer))
++			{
++				return FAILED;
++			}
++		}
++		return INVALID_STATE;
++	}
++
+ 	if (this->method == NULL && this->start_phase2)
+ 	{
+ 		/* generate an EAP Identity response */
+@@ -305,6 +405,8 @@
+ 		.server = server->clone(server),
+ 		.peer = peer->clone(peer),
+ 		.start_phase2 = TRUE,
++		.pap = lib->settings->get_bool(lib->settings,
++							"%s.plugins.eap-ttls.phase2_pap", FALSE, lib->ns),
+ 		.avp = eap_ttls_avp_create(),
+ 	);
+ 

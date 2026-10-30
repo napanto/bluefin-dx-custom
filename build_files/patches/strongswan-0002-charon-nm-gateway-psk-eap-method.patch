@@ -1,0 +1,211 @@
+charon-nm: gateway PSK with client EAP, forced EAP method, AAA identity.
+
+The NetworkManager backend pairs a client authenticating with EAP only with a
+gateway authenticating with a certificate, and its "psk" method is PSK both
+ways. FortiGate IKEv2 dial-up gateways authenticate with a
+group pre-shared key and then ask the user for EAP. New vpn.data items for
+method=eap:
+
+  server-auth=psk     the gateway authenticates with the pre-shared key from the
+                      secret "psk" (bound to local-identity); "password" stays
+                      the EAP secret of "user"
+  eap-method=<type>   insist on this EAP method (eap_type_from_string names,
+                      e.g. ttls) instead of whatever the server asks first; the
+                      FortiGate offers MSCHAPv2 first, which fails for LDAP users
+  aaa-identity=<id>   identity the EAP-TLS/TTLS/PEAP server certificate must
+                      match, instead of accepting any trusted certificate
+
+need_secrets() also asks for "psk" when server-auth=psk.
+
+diff -ruN a/src/charon-nm/nm/nm_creds.c b/src/charon-nm/nm/nm_creds.c
+--- a/src/charon-nm/nm/nm_creds.c	2025-11-07 20:05:36.000000000 +0100
++++ b/src/charon-nm/nm/nm_creds.c	2026-10-30 01:21:48.171157157 +0100
+@@ -50,6 +50,16 @@
+ 	char *pass;
+ 
+ 	/**
++	 * Local IKE identity for the pre-shared key
++	 */
++	identification_t *psk_id;
++
++	/**
++	 * Pre-shared key for IKE, if it differs from the user password
++	 */
++	char *psk;
++
++	/**
+ 	 * Private key decryption password / smartcard pin
+ 	 */
+ 	char *keypass;
+@@ -238,8 +248,18 @@
+ 
+ 	switch (type)
+ 	{
+-		case SHARED_EAP:
+ 		case SHARED_IKE:
++			if (this->psk)
++			{
++				if (me && !me->matches(me, this->psk_id))
++				{
++					goto no_secret;
++				}
++				key = chunk_create(this->psk, strlen(this->psk));
++				break;
++			}
++			/* fall-through */
++		case SHARED_EAP:
+ 			if (!this->pass || !this->user)
+ 			{
+ 				goto no_secret;
+@@ -359,6 +379,17 @@
+ 	this->lock->unlock(this->lock);
+ }
+ 
++METHOD(nm_creds_t, set_psk, void,
++	private_nm_creds_t *this, identification_t *id, char *psk)
++{
++	this->lock->write_lock(this->lock);
++	DESTROY_IF(this->psk_id);
++	this->psk_id = id->clone(id);
++	free(this->psk);
++	this->psk = strdupnull(psk);
++	this->lock->unlock(this->lock);
++}
++
+ METHOD(nm_creds_t, set_key_password, void,
+ 	private_nm_creds_t *this, char *password)
+ {
+@@ -401,6 +432,8 @@
+ 	}
+ 	DESTROY_IF(this->user);
+ 	free(this->pass);
++	DESTROY_IF(this->psk_id);
++	free(this->psk);
+ 	free(this->keypass);
+ 	free(this->keyid.ptr);
+ 	DESTROY_IF(this->usercert);
+@@ -409,6 +442,8 @@
+ 	this->usercert = NULL;
+ 	this->pass = NULL;
+ 	this->user = NULL;
++	this->psk = NULL;
++	this->psk_id = NULL;
+ 	this->keypass = NULL;
+ 	this->keyid = chunk_empty;
+ }
+@@ -443,6 +478,7 @@
+ 			.set_username_password = _set_username_password,
+ 			.set_key_password = _set_key_password,
+ 			.set_pin = _set_pin,
++			.set_psk = _set_psk,
+ 			.set_cert_and_key = _set_cert_and_key,
+ 			.clear = _clear,
+ 			.destroy = _destroy,
+diff -ruN a/src/charon-nm/nm/nm_creds.h b/src/charon-nm/nm/nm_creds.h
+--- a/src/charon-nm/nm/nm_creds.h	2025-11-07 20:05:36.000000000 +0100
++++ b/src/charon-nm/nm/nm_creds.h	2026-10-30 01:21:48.171178008 +0100
+@@ -74,6 +74,16 @@
+ 	void (*set_pin)(nm_creds_t *this, chunk_t keyid, char *pin);
+ 
+ 	/**
++	 * Set a pre-shared key for IKE authentication, used instead of the user
++	 * password, e.g. if the gateway authenticates with a PSK while the client
++	 * uses EAP.
++	 *
++	 * @param id		local IKE identity the key is used with
++	 * @param psk		pre-shared key
++	 */
++	void (*set_psk)(nm_creds_t *this, identification_t *id, char *psk);
++
++	/**
+ 	 * Set the certificate and private key to use for client authentication.
+ 	 *
+ 	 * @param cert		client certificate
+diff -ruN a/src/charon-nm/nm/nm_service.c b/src/charon-nm/nm/nm_service.c
+--- a/src/charon-nm/nm/nm_service.c	2025-12-12 14:19:00.000000000 +0100
++++ b/src/charon-nm/nm/nm_service.c	2026-10-30 01:21:48.188720368 +0100
+@@ -740,6 +740,7 @@
+ {
+ 	identification_t *user = NULL, *id = NULL;
+ 	auth_cfg_t *auth;
++	eap_type_t type = 0;
+ 	const char *str, *method;
+ 
+ 	method = nm_setting_vpn_get_data_item(vpn, "method");
+@@ -781,12 +782,49 @@
+ 		priv->creds->set_username_password(priv->creds, user, (char*)str);
+ 	}
+ 
++	if (streq(method, "eap") &&
++		streq(nm_setting_vpn_get_data_item(vpn, "server-auth"), "psk"))
++	{
++		str = nm_setting_vpn_get_secret(vpn, "psk");
++		if (!str || !*str)
++		{
++			g_set_error(err, NM_VPN_PLUGIN_ERROR,
++						NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
++						"Pre-shared key of the gateway missing.");
++			user->destroy(user);
++			id->destroy(id);
++			return FALSE;
++		}
++		priv->creds->set_psk(priv->creds, id, (char*)str);
++	}
++	str = nm_setting_vpn_get_data_item(vpn, "eap-method");
++	if (streq(method, "eap") && str && *str)
++	{
++		type = eap_type_from_string((char*)str);
++		if (!type)
++		{
++			g_set_error(err, NM_VPN_PLUGIN_ERROR,
++						NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
++						"Unsupported EAP method.");
++			user->destroy(user);
++			id->destroy(id);
++			return FALSE;
++		}
++	}
++
+ 	auth = auth_cfg_create();
+ 	auth->add(auth, AUTH_RULE_AUTH_CLASS,
+ 			  streq(method, "psk") ? AUTH_CLASS_PSK : AUTH_CLASS_EAP);
+-	/* in case EAP-PEAP or EAP-TTLS is used we currently accept any identity */
++	if (type)
++	{
++		auth->add(auth, AUTH_RULE_EAP_TYPE, type);
++	}
++	/* in case EAP-PEAP or EAP-TTLS is used we accept any identity, unless the
++	 * identity of the AAA server is configured */
++	str = nm_setting_vpn_get_data_item(vpn, "aaa-identity");
+ 	auth->add(auth, AUTH_RULE_AAA_IDENTITY,
+-			  identification_create_from_string("%any"));
++			  identification_create_from_string(str && *str ? (char*)str
++															: "%any"));
+ 	auth->add(auth, AUTH_RULE_EAP_IDENTITY, user);
+ 	auth->add(auth, AUTH_RULE_IDENTITY, id);
+ 	peer_cfg->add_auth_cfg(peer_cfg, auth, TRUE);
+@@ -1061,7 +1099,9 @@
+ 	}
+ 
+ 	auth = auth_cfg_create();
+-	if (streq(method, "psk"))
++	if (streq(method, "psk") ||
++		(streq(method, "eap") &&
++		 streq(nm_setting_vpn_get_data_item(vpn, "server-auth"), "psk")))
+ 	{
+ 		auth->add(auth, AUTH_RULE_AUTH_CLASS, AUTH_CLASS_PSK);
+ 	}
+@@ -1250,6 +1290,13 @@
+ 				 streq(method, "psk"))
+ 		{
+ 			need_secret = !nm_setting_vpn_get_secret(settings, "password");
++			if (streq(method, "eap") &&
++				streq(nm_setting_vpn_get_data_item(settings, "server-auth"),
++					  "psk"))
++			{
++				need_secret = need_secret ||
++							  !nm_setting_vpn_get_secret(settings, "psk");
++			}
+ 		}
+ 	}
+ 	*setting_name = NM_SETTING_VPN_SETTING_NAME;
