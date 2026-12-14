@@ -298,7 +298,7 @@ RTEOF
 # ===========================================================================
 # Not packaged for el<N>/EPEL<N>, but exist in Fedora (latest stable, detected
 # dynamically) with el<N>-satisfiable runtime deps. Download the fc<latest> RPMs
-# from a DISABLED Fedora repo and install them; deps resolve from the el<N> base
+# (fedora_fetch in lib.sh) and install them; deps resolve from the el<N> base
 # (no Fedora cascade). Fail loudly if a dep can't be satisfied.
 #
 # schedtool (1.3.0, glibc-only CLI) is a normal Fedora package with no el<N>/EPEL
@@ -313,10 +313,8 @@ FREL="$(latest_fedora)" || { echo "FATAL: cannot detect latest stable Fedora rel
 install_fedora_tool() {
     local tool="$1" rel work
     for rel in "${FREL}" "$((FREL - 1))"; do
-        write_fedora_repo fxextra "${rel}"
         work="$(mktemp -d)"
-        if dnf download -y --nogpgcheck --arch="${ARCH},noarch" --destdir "${work}" \
-               --disablerepo='*' --enablerepo='fxextra*' "${tool}" \
+        if fedora_fetch "${rel}" "${work}" "${tool}" \
            && dnf -y install --setopt=install_weak_deps=False "${work}/${tool}"-*.rpm; then
             echo "EXTRA_TOOL ${tool}: $(rpm -q "${tool}") (from Fedora ${rel})"
             rm -rf "${work}"; return 0
@@ -332,7 +330,6 @@ for tool in nicstat tiptop schedtool; do
 done
 command -v nicstat >/dev/null && command -v tiptop >/dev/null && command -v schedtool >/dev/null \
     || { echo "FATAL: nicstat/tiptop/schedtool not on PATH after install"; exit 1; }
-rm -f /etc/yum.repos.d/_fxextra.repo
 
 # ===========================================================================
 # ### NTSYNC AUTOLOAD (ALL variants): /dev/ntsync for Wine/Proton
@@ -343,7 +340,7 @@ rm -f /etc/yum.repos.d/_fxextra.repo
 #
 # Source: it is a real Fedora package (the Fedora 44 NTSYNC change), noarch with
 # NO runtime deps, so it installs cleanly on ANY base regardless of el version.
-# We pull it from the same DISABLED Fedora repo pattern as the extra tools.
+# We pull it the same way as the extra tools.
 #
 # CAVEAT (documented): the ntsync KERNEL DRIVER was mainlined in Linux 6.14. So:
 #   * inert on the el<N> 6.12.x kernels (:lts -- stock enforces the CentOS
@@ -354,10 +351,8 @@ rm -f /etc/yum.repos.d/_fxextra.repo
 #     and :lts-vanilla-rt (mainline >= 6.14).
 # We install it EVERYWHERE so every variant is ready the moment its kernel
 # supports ntsync; it is harmless where inert.
-write_fedora_repo fxntsync "${FREL}"
 NT_WORK="$(mktemp -d)"; cd "${NT_WORK}"
-dnf download -y --nogpgcheck --arch=noarch \
-    --disablerepo='*' --enablerepo='fxntsync*' ntsync-autoload \
+fedora_fetch "${FREL}" . ntsync-autoload \
     || { echo "FATAL: cannot download ntsync-autoload from Fedora ${FREL}"; exit 1; }
 # noarch, zero deps -> install the local RPM directly.
 dnf -y install --setopt=install_weak_deps=False ./ntsync-autoload-*.noarch.rpm \
@@ -367,7 +362,6 @@ test -f /usr/lib/modules-load.d/ntsync.conf \
     || { echo "FATAL: ntsync-autoload did not ship /usr/lib/modules-load.d/ntsync.conf"; exit 1; }
 grep -qx ntsync /usr/lib/modules-load.d/ntsync.conf \
     || { echo "FATAL: ntsync.conf does not request the ntsync module"; exit 1; }
-rm -f /etc/yum.repos.d/_fxntsync.repo
 cd /; rm -rf "${NT_WORK}"
 echo "ntsync-autoload installed (inert on kernels < 6.14: el<N> 6.12 stock/rt)"
 

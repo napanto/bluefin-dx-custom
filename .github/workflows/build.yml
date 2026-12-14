@@ -48,10 +48,9 @@ jobs:
     outputs:
       matrix: ${{ steps.m.outputs.matrix }}
     steps:
-      # ALL variants build on ghcr.io/projectbluefin/bluefin-lts since the
-      # ublue-os -> projectbluefin org migration (2026-07): the -dx images
-      # were discontinued (build_files/dx.sh replicates the overlay) and the
-      # base tag is resolved at build time by the "Resolve base" step below.
+      # ALL variants build on ghcr.io/ublue-os/bluefin:lts (the developer tools come
+      # from build_files/dx.sh); the tag is resolved to a digest at build time by the
+      # "Resolve base" step below.
       #
       # zfs_require=1 makes a failed ZFS build a hard error for variants we
       # EXPECT to have ZFS (stock ENFORCES the original CentOS el10 6.12
@@ -69,26 +68,28 @@ jobs:
       # against. hwe ships without ZFS until OpenZFS catches up (the gate
       # auto-recovers); :lts (base Fedora 7.0.x kernel + base kmod-zfs)
       # covers the ZFS-on-a-Fedora-kernel case meanwhile.
+      #
+      # A scheduled run skips the variants that would come out identical; the rules
+      # (and the variant table) are in .github/scripts/plan-variants.py.
+      - name: Checkout
+        uses: actions/checkout@v7
       - name: Select variants
         id: m
         env:
+          EVENT: ${{ github.event_name }}
           VARIANT: ${{ inputs.variant || 'all' }}
-          VARIANTS: |
-            [{"tag":"lts",            "flavor":"stock",      "zfs_require":"1"},
-             {"tag":"lts-rt",         "flavor":"rt-el10",    "zfs_require":"0"},
-             {"tag":"lts-hwe",        "flavor":"hwe",        "zfs_require":"0"},
-             {"tag":"lts-vanilla",    "flavor":"vanilla",    "zfs_require":"0"},
-             {"tag":"lts-vanilla-rt", "flavor":"vanilla-rt", "zfs_require":"0"}]
+          IMAGE: ghcr.io/${{ github.repository_owner }}/bluefin-dx-custom
+          BASE: ghcr.io/ublue-os/bluefin:lts
         run: |
           set -euo pipefail
-          m="$(jq -c --arg v "${VARIANT}" '[.[] | select($v == "all" or .tag == $v)]' <<<"${VARIANTS}")"
-          [ "$(jq length <<<"${m}")" -gt 0 ] || { echo "FATAL: unknown variant '${VARIANT}'"; exit 1; }
+          m="$(python3 .github/scripts/plan-variants.py)"
           echo "matrix=${m}" >> "$GITHUB_OUTPUT"
-          echo "${m}" | jq .
+          jq . <<<"${m}"
 
   build:
     name: ${{ matrix.tag }}
     needs: plan
+    if: needs.plan.outputs.matrix != '[]'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -104,11 +105,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # The upstream floating tags (stable/lts/10) are SINGLE-ARCH manifests and
-      # have been observed pointing at the wrong arch (:stable was arm64-only on
-      # 2026-07-17 while :lts/:10 were amd64). Resolve, at build time, the first
-      # candidate tag that actually provides amd64, and pin its DIGEST so the
-      # tag can't flip between resolve and build.
+      # Resolve, at build time, the candidate tags that actually provide amd64, and
+      # pin the DIGEST so the tag can't flip between resolve and build. (The former
+      # base's tags were single-arch and once pointed at arm64 only, 2026-07-17.)
       # Emits the ORDERED list of amd64-providing candidates rather than just the
       # first: arch alone turned out to be insufficient (see the rpmdb health
       # probe further down), so the choice is finalised there. Kept skopeo-only
@@ -118,9 +117,9 @@ jobs:
         id: basecand
         run: |
           set -euo pipefail
-          repo="ghcr.io/projectbluefin/bluefin-lts"
+          repo="ghcr.io/ublue-os/bluefin"
           cands=""
-          for tag in stable lts 10; do
+          for tag in lts; do
             ref="${repo}:${tag}"
             raw="$(skopeo inspect --raw "docker://${ref}" 2>/dev/null)" || { echo "cannot inspect ${ref}; skipping"; continue; }
             if jq -e '.manifests' <<<"${raw}" >/dev/null 2>&1; then
@@ -143,7 +142,7 @@ jobs:
             cands="${cands}${cands:+ }${repo}@${digest}"
           done
           [ -n "${cands}" ] \
-            || { echo "FATAL: no amd64 bluefin-lts base among tags: stable lts 10"; exit 1; }
+            || { echo "FATAL: no amd64 base among the tags of ${repo}"; exit 1; }
 
           # --- base regression guard -------------------------------------------
           # Upstream re-points stable/lts/10 freely, and they are not monotonic:
@@ -166,8 +165,10 @@ jobs:
             echo "base-regression: baseline (base shipped in published :${{ matrix.tag }}) = ${BASELINE}"
             kept=""
             for ref in ${cands}; do
+              # ublue-os/bluefin has no created LABEL; fall back to the image's own date.
+              # Cut to whole seconds, so that the string comparison below is valid.
               created="$(skopeo inspect --config "docker://${ref}" 2>/dev/null \
-                           | jq -r '.config.Labels["org.opencontainers.image.created"] // empty')"
+                           | jq -r '.config.Labels["org.opencontainers.image.created"] // .created // empty | sub("\\.[0-9]+"; "")')"
               if [ -z "${created}" ]; then
                 echo "  ${ref}: no created label -- keeping (cannot judge)"
               elif [ "${created}" \< "${BASELINE}" ]; then
@@ -305,6 +306,32 @@ jobs:
           exit 1
       # WORKAROUND-END: base-rpmdb-corruption
 
+      # Compiler cache for the long C builds (OpenZFS, the amdgpu/gpu-sched rebuild,
+      # strongSwan, gnome-remote-desktop). It only replaces compilations whose
+      # inputs are identical, and lives in a bind mount, so the image is the same
+      # with or without it. A static ccache binary is used so that no package has to
+      # be added to the image either.
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ccache/cache
+          key: ccache-${{ matrix.tag }}-${{ github.run_id }}
+          restore-keys: ccache-${{ matrix.tag }}-
+      - name: Install ccache
+        env:
+          CCACHE_VERSION: "4.14.4"
+          CCACHE_SHA256: fd8e69ccb112308b60e4d2af96dab4f862f92118d115a10510bd6bfd8f52285b
+        run: |
+          set -euxo pipefail
+          n="ccache-${CCACHE_VERSION}-linux-x86_64-musl-static"
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/ccache.tar.xz" \
+            "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/${n}.tar.xz"
+          echo "${CCACHE_SHA256}  ${RUNNER_TEMP}/ccache.tar.xz" | sha256sum -c -
+          mkdir -p ccache/bin ccache/cache
+          tar -xJf "${RUNNER_TEMP}/ccache.tar.xz" -C "${RUNNER_TEMP}"
+          install -m0755 "${RUNNER_TEMP}/${n}/ccache" ccache/bin/ccache
+          CCACHE_DIR="${PWD}/ccache/cache" ccache/bin/ccache --zero-stats
+
       # Build with podman/buildah. Tag with both the stable tag and a
       # date-stamped tag so you can roll back to a known-good build.
       - name: Build image
@@ -312,6 +339,11 @@ jobs:
         run: |
           set -euxo pipefail
           DATE_TAG="${{ matrix.tag }}.$(date +%Y%m%d)"
+          # Dated tags are for rollback, so a second build on the same day must not
+          # move the first one's tag.
+          if skopeo inspect --raw "docker://${IMAGE_REGISTRY,,}/${IMAGE_NAME,,}:${DATE_TAG}" >/dev/null 2>&1; then
+            DATE_TAG="${DATE_TAG}.$(date +%H%M)"
+          fi
           # Stamp OUR identity into the OCI labels. Without these, bootc status
           # shows the BASE image's created/version/revision, which is useless for
           # telling whether the running image carries a given commit.
@@ -319,10 +351,12 @@ jobs:
           # Record WHICH base we built on, so the next run can detect an upstream
           # tag rollback (see the base-regression guard in "Resolve base").
           BASE_REF="${{ steps.base.outputs.base }}"
-          BASE_CREATED="$(podman inspect "${BASE_REF}" --format '{{index .Labels "org.opencontainers.image.created"}}' 2>/dev/null || true)"
+          BASE_CREATED="$(skopeo inspect --config "docker://${BASE_REF}" 2>/dev/null \
+                            | jq -r '.config.Labels["org.opencontainers.image.created"] // .created // empty | sub("\\.[0-9]+"; "")' || true)"
           [ -n "${BASE_CREATED}" ] || BASE_CREATED="unknown"
           podman build \
             --pull=always \
+            --volume "${PWD}/ccache:/ccache" \
             --build-arg BASE_IMAGE="${{ steps.base.outputs.base }}" \
             --build-arg KERNEL_FLAVOR="${{ matrix.flavor }}" \
             --build-arg ZFS_REQUIRE="${{ matrix.zfs_require }}" \
@@ -335,6 +369,20 @@ jobs:
             -t "${IMAGE_NAME}:${DATE_TAG}" \
             -f Containerfile .
           echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
+          CCACHE_DIR="${PWD}/ccache/cache" ccache/bin/ccache --show-stats
+
+      # Record the kernel in the image's ostree.linux label (the ublue convention).
+      # plan-variants.py reads it back to see whether a newer kernel is out. It is
+      # only known after the build; a LABEL-only build adds no filesystem layer.
+      - name: Label the kernel
+        run: |
+          set -euxo pipefail
+          img="${IMAGE_NAME}:${{ matrix.tag }}"
+          kver="$(podman run --rm --entrypoint="" "${img}" bash -c 'basename "$(dirname /usr/lib/modules/*/vmlinuz)"')"
+          [ -n "${kver}" ]
+          printf 'FROM localhost/%s\nLABEL ostree.linux="%s"\n' "${img}" "${kver}" \
+            | podman build --pull=never -t "${img}" -t "${IMAGE_NAME}:${{ steps.build.outputs.date_tag }}" -
+          podman inspect "${img}" --format '{{index .Labels "ostree.linux"}}' | grep -qxF "${kver}"
 
       # Sanity-check the freshly built image. perf must run and -- for the
       # variants whose userspace tracks the kernel (hwe + vanilla*) -- the
@@ -401,14 +449,14 @@ jobs:
                      99-thrustmaster-wheel-perms.rules 99-thrustmaster-uaccess.rules; do
               [ -f "/usr/lib/udev/rules.d/$r" ] || { echo "MISSING udev rule $r"; exit 1; }
             done
-            # dx overlay must be present in EVERY tag (the projectbluefin bases
-            # dropped the -dx images; build_files/dx.sh replicates the layer).
+            # dx overlay must be present in EVERY tag (the base is the
+            # plain image; build_files/dx.sh adds the layer).
             rpm -q code docker-ce libvirt-daemon-kvm cockpit-bridge ublue-os-libvirt-workarounds >/dev/null \
               || { echo "MISSING dx overlay packages"; exit 1; }
             [ -L /etc/systemd/system/sockets.target.wants/docker.socket ] \
               || { echo "docker.socket not enabled"; exit 1; }
-            # The legacy ublue-os->projectbluefin auto-migration units must NOT
-            # be in the final image (common.sh strips them defensively).
+            # Units that would rebase the host to another image by themselves must
+            # NOT be in the final image.
             if ls /usr/lib/systemd/system/bluefin-lts-migration.* >/dev/null 2>&1; then
               echo "bluefin-lts-migration units present in final image"; exit 1
             fi
@@ -439,6 +487,15 @@ jobs:
               waypipe --version | grep -qx "  $feat" \
                 || { echo "waypipe built without $feat"; exit 1; }
             done
+
+            # The path the kernel uses to load modules by itself must exist (lib.sh,
+            # link_kernel_modprobe), and the image must ship an empty machine-id.
+            mp=$(sed -nE "s/^CONFIG_MODPROBE_PATH=\"([^\"]+)\"\$/\1/p" "/usr/lib/modules/${KVER}/config")
+            [ -n "$mp" ] && [ -x "$mp" ] || { echo "kernel modprobe path [$mp] missing"; exit 1; }
+            [ ! -s /etc/machine-id ] || { echo "/etc/machine-id is not empty"; exit 1; }
+            # Exactly one kernel: bootc would not know which one to boot.
+            [ "$(ls -d /usr/lib/modules/*/vmlinuz | wc -l)" = 1 ] \
+              || { echo "more than one kernel:"; ls -d /usr/lib/modules/*/vmlinuz; exit 1; }
 
             # ntsync autoload drop-in must be present in EVERY tag (inert on
             # kernels < 6.14, i.e. the el<N> 6.12 stock/rt kernels).
@@ -510,9 +567,17 @@ jobs:
               echo "GPU driver OK: $f"
             done'
 
-      # --- Push (skipped on pull_request) ------------------------------------
+      # Only main writes the cache, and only after a verified build.
+      - name: Save compiler cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ccache/cache
+          key: ccache-${{ matrix.tag }}-${{ github.run_id }}
+
+      # --- Push (only from main: a run on another branch is a build-only test) --
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: redhat-actions/podman-login@v2
         with:
           registry: ghcr.io
@@ -520,7 +585,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push to GHCR
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         id: push
         uses: redhat-actions/push-to-registry@v3
         with:
@@ -529,7 +594,7 @@ jobs:
           registry: ${{ steps.refs.outputs.registry }}
 
       - name: Image published
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           echo "Pushed ${{ steps.refs.outputs.registry }}/${{ steps.refs.outputs.image }}:${{ matrix.tag }}"
           echo "Digest: ${{ steps.push.outputs.digest }}"

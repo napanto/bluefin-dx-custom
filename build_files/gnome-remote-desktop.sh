@@ -143,7 +143,7 @@ fi
 EL="$(el_version)"
 SRPM="gnome-remote-desktop-${GRD_VER}-${GRD_REL}.src.rpm"
 
-WORK="$(mktemp -d)"; cd "${WORK}"
+WORK="$(build_workdir grd)"; cd "${WORK}"
 curl -fsSL --retry 3 -O "${KOJI_BASE}/${GRD_VER}/${GRD_REL}/src/${SRPM}"
 rpm -qp --qf 'fetched %{NAME}-%{VERSION}-%{RELEASE}\n' "${SRPM}" \
     || { echo "FATAL: ${SRPM} is not a readable source RPM"; exit 1; }
@@ -229,6 +229,7 @@ for f in *.patch; do
     cp "${f}" "${TOP}/SOURCES/" 2>/dev/null || true
 done
 cp gnome-remote-desktop.spec "${TOP}/SPECS/"
+enable_ccache
 
 rpmbuild \
     --define "_topdir ${TOP}" \

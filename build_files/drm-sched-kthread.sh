@@ -129,9 +129,10 @@ dnf -y install --setopt=install_weak_deps=False \
 # the host gcc major so the out-of-tree build doesn't trip -Werror=attributes
 # (gcc-16 __counted_by). Shared with hid-tmff2.sh / zfs.sh. No-op if already ok.
 ensure_kernel_gcc "${KVER}" || true
+enable_ccache
 
 JOBS="$(build_jobs)"
-WORK="$(mktemp -d)"
+WORK="$(build_workdir drm)"
 SRC="${WORK}/linux-${TARV}"
 
 # --- fetch + extract only the driver dirs the patches touch ------------------
@@ -260,15 +261,9 @@ options gpu_sched kthread_cpus=0-7,16-23
 EOF
 
 # --- refresh the initramfs so any early-loaded copy is the patched one -------
-# Same args as kernel.sh's regen_initramfs (lvm/storage, portable) -- inlined
-# because that helper lives in kernel.sh, not lib.sh. Keeps the in-image
-# initramfs consistent with the swapped /usr modules regardless of load order.
-echo "--- regenerating initramfs for ${KVER} (lvm/storage) ---"
-dracut --force --no-hostonly --add "lvm dm" --kver "${KVER}" \
-    "/usr/lib/modules/${KVER}/initramfs.img" \
-    || { echo "FATAL: dracut failed for ${KVER}"; exit 1; }
-test -s "/usr/lib/modules/${KVER}/initramfs.img" \
-    || { echo "FATAL: initramfs.img not produced for ${KVER}"; exit 1; }
+# Keeps the in-image initramfs consistent with the swapped /usr modules
+# regardless of load order.
+regen_initramfs "${KVER}"
 
 # Restore the devel tree pristine WHILE ${WORK} (the header backup) still exists,
 # then disable the trap and clean up. (On any earlier failure the trap fires with

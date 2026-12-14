@@ -1,32 +1,23 @@
 # bluefin-dx-custom
 
 Personal [bootc](https://bootc-dev.github.io/bootc/) images built on top of
-[**Bluefin LTS**](https://github.com/projectbluefin/bluefin-lts). **One**
+[**Bluefin LTS**](https://github.com/ublue-os/bluefin-lts). **One**
 Containerfile builds **five** variants from a single, centralized set of
 "additions" — the only thing that differs per variant is how the kernel (and
 the kernel-coupled userspace: `perf`, `kernel-tools`, …) is handled.
 
-> **projectbluefin migration (2026-07).** Upstream moved from the `ublue-os`
-> GitHub org to `projectbluefin` with a new deploy pipeline. The old
-> `ghcr.io/ublue-os/bluefin-dx:lts*` bases are legacy, the **`-dx` images were
-> discontinued** (upstream's replacement, `ujust devmode`, is runtime-only —
-> groups/brew/Lima — and does *not* bake docker/VS Code/libvirt into the
-> image), and most `ghcr.io/projectbluefin/bluefin-lts` tags currently ship a
-> **Fedora ("coreos-stable") kernel** on the el10 userspace instead of the el10
-> kernel — a transitional tag mess: per the maintainer (2026-07-18) the 6.12
-> CentOS kernel **stays** ("it's our only guaranteed ZFS") pending a tag
-> reorganization. This repo therefore (a) builds every variant on the
-> projectbluefin base (tag resolved at build time — see the workflow's
-> *Resolve base* step: the upstream floating tags are single-arch and have
-> pointed at the wrong arch), (b) replicates the dx overlay itself
-> (`build_files/dx.sh`), and (c) has `stock` **enforce** the original CentOS
-> el10 kernel itself, so `:lts` is 6.12 + ZFS no matter which kernel any base
-> tag carries.
+> **The base (changed 2026-12-14).** All variants build on
+> `ghcr.io/ublue-os/bluefin:lts`: CentOS Stream 10, CentOS kernel, GNOME 50. From
+> 2026-07 they were built on `projectbluefin/bluefin-lts`, but that repo was
+> **archived on 2026-10-24** (the LTS stays in `ublue-os`) and its last image dates
+> from 2026-10-11, so it gets no more updates. Two things are done here rather than
+> taken from the base: the developer tools (`build_files/dx.sh`) and the kernel of
+> every variant, `:lts` included (`stock` **enforces** the CentOS one).
 
 ## The five variants
 
-All variants build on `ghcr.io/projectbluefin/bluefin-lts` (tag `stable`,
-falling back to `lts` → `10` if `stable` doesn't currently provide amd64).
+All variants build on `ghcr.io/ublue-os/bluefin:lts`, pinned to its amd64 digest at
+build time.
 
 | Tag | Kernel | Kernel-coupled userspace | ZFS |
 | --- | --- | --- | --- |
@@ -39,7 +30,9 @@ falling back to `lts` → `10` if `stable` doesn't currently provide amd64).
 All five share the **same additions** (see *What every variant adds* below); the
 kernel is the only axis of difference.
 
-Images are rebuilt **nightly** by GitHub Actions (and on every push). **Nothing
+GitHub Actions checks **every night** what is new and rebuilds only the variants
+that would change: a new base, a new kernel (for `hwe` and `vanilla*`), or a
+published image older than 7 days. A push to `main` rebuilds all five. **Nothing
 version-specific is hardcoded** — the el version (`rpm -E %rhel`), the latest
 stable Fedora release, the kernel NEVRA, and the OpenZFS release are all derived
 at build time, so each rebuild tracks whatever the base / Koji / the COPR / Fedora
@@ -148,34 +141,27 @@ sudo bootc rollback                                                   # previous
   at the same NEVR, so userspace stays aligned. Because the COPR currently tracks
   mainline `7.1.x` (above stable OpenZFS's `7.0` ceiling), ZFS on these tags is
   built from OpenZFS `master` when possible.
-- **`:lts-vanilla` / `:lts-vanilla-rt` bake a `kernel.modprobe` karg.** The
-  vanilla COPR kernels are built for Fedora ≥ 42's merged-sbin layout
-  (`CONFIG_MODPROBE_PATH="/usr/bin/modprobe"`), but the el10 userspace ships
-  modprobe only at `/usr/sbin/modprobe` — so **kernel-initiated** module
-  autoload (filesystems on `mount`, netfilter, crypto, …) execs a nonexistent
-  path and silently fails, and the deployment can't even mount its XFS root
-  (dracut emergency shell, empty journal; udev-loaded modules like `nvme` are
-  unaffected because libkmod bypasses the usermode helper). `kernel.sh` detects
-  the mismatch from the installed kernel's own config and bakes
-  `/usr/lib/bootc/kargs.d/50-vanilla-modprobe-path.toml` with
-  `sysctl.kernel.modprobe=/usr/sbin/modprobe` (applied by the kernel *before*
-  the initramfs runs). Self-disabling: prints
-  `WORKAROUND-INACTIVE: vanilla-modprobe-path` once kernel config and
-  userspace agree.
+- **Fedora kernels get a `/usr/bin/modprobe` link.** Fedora and vanilla kernels are
+  built for a merged-sbin layout (`CONFIG_MODPROBE_PATH="/usr/bin/modprobe"`), but
+  el10 ships modprobe only at `/usr/sbin/modprobe`. Without the link every
+  **kernel-initiated** module load (filesystems on `mount`, dm-crypt, netfilter,
+  crypto) fails silently, and the deployment can't even mount its XFS root (dracut
+  emergency shell, empty journal). `link_kernel_modprobe()` in `lib.sh` reads the
+  path from the installed kernel's own config, creates it in the image and in the
+  initramfs, and the CI checks it. Until 2026-09 this was a `sysctl.kernel.modprobe`
+  karg, which is harmless if a host still carries it.
 - **`:lts-rt` / `:lts-vanilla-rt` are realtime kernels.** RT trades throughput
   for determinism — they are for **low-latency** workloads (audio, control), not
   gaming, where the stock or HWE kernel will perform better.
 - **`:lts` (stock) enforces the original CentOS el10 `6.12.x` kernel.**
-  Upstream's tags are mid-reorganization (most currently carry the Fedora
-  coreos-stable kernel; the maintainer confirmed 6.12 stays as their
-  guaranteed-ZFS line). `stock` doesn't trust the tag: if the base kernel is
+  `stock` doesn't trust the base tag: if the base kernel is
   already el10 it keeps it untouched (original behavior); otherwise it erases
   the Fedora kernel and installs the latest CentOS `kernel` from the base's
   own repos (local-RPM install to sidestep the base's `installonlypkgs=''`
   filter), with the matching el10 `perf`/`kernel-tools` — no Fedora
   userspace/llvm swap either way.
-- **`:lts-hwe` tracks the latest stable Fedora kernel.** Upstream pins the
-  coreos-stable kernel it validated; this image **swaps it for the current
+- **`:lts-hwe` tracks the latest stable Fedora kernel.** The base ships the CentOS
+  kernel; this image **swaps it for the current
   latest-stable Fedora kernel** (detected dynamically) and aligns the
   kernel-coupled userspace to that same `fc<latest>` NEVRA from Koji, failing
   the build loudly if it can't. See *How the hwe kernel swap works* below.
@@ -454,11 +440,26 @@ lint`.
   release. **Expires** when the last fitting Fedora goes EOL (F44: spring 2027): if
   the base still has glibc 2.39 by then the build `FATAL`s, and `perf` will have to
   be built from source.
+- **Fedora packages** — `fedora_fetch()` asks the Fedora repos which build is
+  current but downloads it from **Koji**. The repo copies carry per-file IMA
+  signatures that el10's `rpm` cannot read since `4.19.1.1-30` (2026-11-20): such a
+  package looks empty and conflicts on `/usr/lib/.build-id`.
 - **OpenZFS release** — `openzfs_ref_for_kernel()` reads each release's `META`
   `Linux-Maximum` and picks the latest stable that supports the kernel, else
   `master`, else fails the variant's ZFS cleanly.
 - All resolvers **`FATAL` loudly** when a version can't be resolved, rather than
   silently mis-building.
+
+### What keeps CI time down
+
+- **Nothing new, no build.** `.github/scripts/plan-variants.py` decides per variant
+  on the nightly run (see *The five variants*). When in doubt it builds.
+- **Compiler cache.** OpenZFS, the patched `amdgpu`/`gpu-sched` modules, strongSwan
+  and gnome-remote-desktop compile through `ccache` (`enable_ccache()` in `lib.sh`).
+  The cache is a bind mount kept by `actions/cache`, one per variant, written only
+  after a verified build of `main`. It is not part of the image, and identical
+  inputs give identical objects, so it cannot change what ships.
+- A run on any branch other than `main` builds and verifies but does not publish.
 
 ### Build a single variant in CI
 
@@ -473,14 +474,11 @@ gh workflow run build.yml -f variant=lts-vanilla-rt
 
 ```bash
 podman build \
-  --build-arg BASE_IMAGE=ghcr.io/projectbluefin/bluefin-lts:stable \
+  --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin:lts \
   --build-arg KERNEL_FLAVOR=stock \
   --build-arg ZFS_REQUIRE=1 \
   -t ghcr.io/napanto/bluefin-dx-custom:lts .
 ```
-
-(If `:stable` is currently the wrong arch — see the workflow's *Resolve base*
-step — use `:lts` / `:10` or an explicit amd64 digest.)
 
 `BASE_IMAGE` / `KERNEL_FLAVOR` / `ZFS_REQUIRE` triples per tag are in the table at
 the top of the `Containerfile` (and the workflow matrix). `ZFS_REQUIRE=1` makes a
@@ -491,8 +489,7 @@ missing ZFS a hard failure (`:lts`); `0` feasibility-gates it
 
 ## How the `hwe` kernel swap works (and its fragility)
 
-The `hwe` flavor replaces the *older* Fedora kernel upstream grafts onto the el10
-base with the **current latest-stable Fedora kernel**, and aligns the
+The `hwe` flavor replaces the CentOS kernel of the el10 base with the **current latest-stable Fedora kernel**, and aligns the
 kernel-coupled userspace (`perf`, `python3-perf`, `kernel-tools`,
 `kernel-tools-libs`, `libperf` — all built from the **kernel** SRPM, so their
 exact NEVRA must equal the kernel's) to that same kernel. In `build_files/kernel.sh`:
@@ -504,7 +501,7 @@ exact NEVRA must equal the kernel's) to that same kernel. In `build_files/kernel
 2. Downloads the full **`fc<latest>` kernel set** (`kernel`, `-core`, `-modules`,
    `-modules-core`, `-modules-extra`, `-devel`, `-devel-matched`) **and** the five
    kernel-coupled userspace RPMs at the exact NEVRA from Koji, verifying each.
-3. **Erases the inherited Fedora kernel** and installs the `fc<latest>` kernel set
+3. **Erases the inherited kernel** and installs the `fc<latest>` kernel set
    (clean deps), then `--force`-swaps the kernel-coupled userspace + pinned
    `kernel-headers` (their only unmet el10 "dep" is the cosmetic
    `filesystem(unmerged-sbin-symlinks)`; el10 is merged-usr). **versionlocks** the

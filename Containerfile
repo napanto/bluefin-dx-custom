@@ -8,30 +8,24 @@
 # Wayland apps) is applied to every variant via build_files/. The ONLY thing
 # that differs per variant is the kernel handling, passed in as build args:
 #
-#   BASE_IMAGE      the projectbluefin bluefin-lts base to build on. Since the
-#                   ublue-os -> projectbluefin org migration (2026-07) every
-#                   variant builds on ghcr.io/projectbluefin/bluefin-lts; the
-#                   old ghcr.io/ublue-os/bluefin-dx:lts* bases are legacy. The
-#                   -dx images are GONE upstream (build_files/dx.sh replicates
-#                   that overlay), and most base tags currently ship a FEDORA
-#                   ("coreos-stable") kernel while upstream sorts out its tag
-#                   scheme (6.12 stays per the maintainer, 2026-07-18) -- the
-#                   stock flavor therefore ENFORCES the CentOS el10 kernel
-#                   itself; see kernel.sh.
-#                   NOTE: the workflow resolves the tag at build time (the
-#                   upstream floating tags are single-arch and occasionally
-#                   point at the wrong arch; see build.yml "Resolve base").
+#   BASE_IMAGE      the Bluefin LTS base to build on: ghcr.io/ublue-os/bluefin:lts,
+#                   CentOS Stream 10 with the CentOS kernel and GNOME 50. From
+#                   2026-07 to 2026-12 this was projectbluefin/bluefin-lts; that
+#                   repo was archived on 2026-10-24 (LTS stays in ublue-os) and its
+#                   last image is of 2026-10-11. The base carries no developer
+#                   tools; build_files/dx.sh adds them.
+#                   NOTE: the workflow resolves the tag to an amd64 digest at build
+#                   time (see build.yml "Resolve base").
 #   KERNEL_FLAVOR   how build_files/kernel.sh treats the kernel + the
 #                   kernel-coupled userspace (perf/kernel-tools/...).
 #
-#   Tag                | BASE_IMAGE (resolved tag of                | KERNEL_FLAVOR | ZFS_REQUIRE
-#                      | ghcr.io/projectbluefin/bluefin-lts)        |               |
-#   -------------------|--------------------------------------------|---------------|------------
-#   :lts               | stable (-> lts -> 10 fallback)             | stock         | 1
-#   :lts-rt            | stable (-> lts -> 10 fallback)             | rt-el10       | 0
-#   :lts-hwe           | stable (-> lts -> 10 fallback)             | hwe           | 0
-#   :lts-vanilla       | stable (-> lts -> 10 fallback)             | vanilla       | 0
-#   :lts-vanilla-rt    | stable (-> lts -> 10 fallback)             | vanilla-rt    | 0
+#   Tag                | KERNEL_FLAVOR | ZFS_REQUIRE
+#   -------------------|---------------|------------
+#   :lts               | stock         | 1
+#   :lts-rt            | rt-el10       | 0
+#   :lts-hwe           | hwe           | 0
+#   :lts-vanilla       | vanilla       | 0
+#   :lts-vanilla-rt    | vanilla-rt    | 0
 #
 # ZFS_REQUIRE=1 turns a failed ZFS (re)build into a hard FATAL (variants we expect
 # ZFS on); 0 feasibility-gates it (rt / vanilla-mainline kernels may legitimately
@@ -39,12 +33,12 @@
 #
 # Build, e.g.:
 #   podman build \
-#     --build-arg BASE_IMAGE=ghcr.io/projectbluefin/bluefin-lts:stable \
+#     --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin:lts \
 #     --build-arg KERNEL_FLAVOR=stock \
 #     --build-arg ZFS_REQUIRE=1 \
 #     -t ghcr.io/napanto/bluefin-dx-custom:lts .
 
-ARG BASE_IMAGE=ghcr.io/projectbluefin/bluefin-lts:stable
+ARG BASE_IMAGE=ghcr.io/ublue-os/bluefin:lts
 
 # ============================================================================
 # ### STAGE: waypipe-build -- compile waypipe, ship only the binary
@@ -121,7 +115,7 @@ RUN --mount=type=cache,target=/var/cache/dnf \
 # ============================================================================
 # STEP 2a: DX OVERLAY -- replicate the discontinued upstream -dx layer (VS Code,
 # docker-ce, libvirt/KVM + ublue workarounds, cockpit, podman/docker sockets).
-# The projectbluefin bases are all ENABLE_DX=0; upstream's `ujust devmode` is
+# The base is the plain (non-dx) image; upstream's `ujust devmode` is
 # runtime-only (groups/brew/Lima) and does NOT bake these packages in. The two
 # dx system files (VS Code skel settings + the docker-group privileged-setup
 # hook) are COPY'd here, verbatim from upstream's dx overrides.
@@ -308,6 +302,11 @@ RUN rm -rf /tmp/build_files && \
     rm -rf /var/cache/dnf /var/lib/dnf/repos /var/lib/dnf/history.sqlite* 2>/dev/null; \
     true
 
+# An image must ship an EMPTY machine-id, or every machine installed from it gets
+# the same one. The base fills it by accident since lts.20261203 (ublue-os/
+# bluefin-lts#2341), and any systemd update in our own steps would do it too.
+RUN : > /etc/machine-id
+
 RUN bootc container lint
 
 # ============================================================================
@@ -315,7 +314,7 @@ RUN bootc container lint
 # ============================================================================
 # MUST be last: labels are inherited from the base unless we override them, and
 # `bootc status` renders "Version: <image.version> (<image.created>)" from these.
-# Without this block both come straight from ghcr.io/projectbluefin/bluefin-lts,
+# Without this block both come straight from the base image,
 # so `bootc status` reported the BASE's build stamp (e.g. "10 (2026-06-29...)")
 # for an image actually built 2026-08-18, and image.revision pointed at
 # upstream's commit rather than ours -- useless for answering "does the running

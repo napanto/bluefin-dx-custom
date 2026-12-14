@@ -1,23 +1,18 @@
 #!/usr/bin/env bash
 #
-# dx.sh -- replicate the Bluefin "dx" developer overlay on the new
-# projectbluefin bases.
+# dx.sh -- add the Bluefin "dx" developer overlay to the plain LTS base.
 #
-# WHY THIS EXISTS: with the ublue-os -> projectbluefin org migration the -dx
-# images were DISCONTINUED. The published ghcr.io/projectbluefin/bluefin-lts*
-# images are all built with ENABLE_DX=0; upstream's replacement is the *runtime*
-# `ujust devmode` (user groups + brew tools + Lima), which does NOT bake
-# docker-ce / VS Code / libvirt / cockpit into the image. Our old bases
-# (ghcr.io/ublue-os/bluefin-dx:lts*) DID bake them in, and this machine uses
-# them -- so we replicate the dx build-time overlay here, mirroring upstream's
-# build_scripts/overrides/dx/{00-packages.sh,20-services.sh} (identical in the
-# old ublue-os and new projectbluefin repos as of 2026-07).
+# WHY THIS EXISTS: we build on ghcr.io/ublue-os/bluefin:lts, which has no docker-ce,
+# VS Code, libvirt or cockpit. This mirrors upstream's
+# build_scripts/overrides/dx/{00-packages.sh,20-services.sh}. It was written in
+# 2026-07, when the project had moved to projectbluefin and dropped its -dx images.
+# The LTS is back in ublue-os and publishes bluefin-dx:lts again, so this script
+# could be replaced by that base; keeping it makes the package set ours to decide.
 #
 # Runs AFTER common.sh, BEFORE kernel_post.sh (the fc llvm-libs swap must stay
 # the LAST package operation; nothing here needs llvm).
 #
-# REMOVAL TRIGGER: drop this script if upstream ever republishes dx images and
-# the Containerfile goes back to a -dx base.
+# REMOVAL TRIGGER: the Containerfile moving to the ublue-os/bluefin-dx:lts base.
 
 set -euxo pipefail
 

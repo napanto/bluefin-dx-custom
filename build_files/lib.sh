@@ -251,6 +251,41 @@ write_fedora_repo() {
       > "/etc/yum.repos.d/_${tag}.repo"
 }
 
+# Download the newest fc<rel> build of each package into a directory, from Koji.
+#
+# The repos only tell us WHICH build is current; the file comes from Koji, because
+# the copies in the repos carry a per-file IMA signature and el10's rpm cannot read
+# those since 4.19.1.1-30 (2026-11-20, hardening for CVE-2026-103242: it wants all
+# signatures of a package to have the same length, Fedora's vary by a byte or two).
+# Such a package looks EMPTY: installing it fails, and one that was installed by an
+# older rpm conflicts on /usr/lib/.build-id with whatever comes next. Koji keeps the
+# same builds unsigned. It is where the hwe kernel comes from too.
+#
+# Usage: fedora_fetch <fedora-release> <directory> <package>...
+fedora_fetch() {
+    local rel="$1" dir="$2" a p n v r pa src sn sv sr f
+    shift 2
+    a="$(arch)"
+    write_fedora_repo fxfetch "${rel}" || return 1
+    for p in "$@"; do
+        n=""
+        read -r n v r pa src < <(dnf -q repoquery --disablerepo='*' --enablerepo='fxfetch*' \
+            --arch="${a},noarch" --latest-limit=1 \
+            --qf '%{name} %{version} %{release} %{arch} %{sourcerpm}' "${p}" 2>/dev/null | tail -1) || true
+        [ -n "${n}" ] || { echo "fedora_fetch: no ${p} in Fedora ${rel}" >&2; return 1; }
+        # Koji's path is the SOURCE package's name/version/release.
+        src="${src%.src.rpm}"; sr="${src##*-}"; src="${src%-*}"; sv="${src##*-}"; sn="${src%-*}"
+        f="${n}-${v}-${r}.${pa}.rpm"
+        curl -fsSL --retry 3 -o "${dir}/${f}" \
+            "https://kojipkgs.fedoraproject.org/packages/${sn}/${sv}/${sr}/${pa}/${f}" \
+            || { echo "fedora_fetch: cannot download ${f} from Koji" >&2; return 1; }
+        rpm -qpl "${dir}/${f}" 2>/dev/null | grep '^/' >/dev/null \
+            || { echo "fedora_fetch: rpm cannot read ${f}" >&2; return 1; }
+        echo "fedora_fetch: ${f}" >&2
+    done
+    rm -f /etc/yum.repos.d/_fxfetch.repo
+}
+
 # Resolve & download the fc<rel> kernel-headers RPM whose VERSION LINE matches the
 # running kernel's major.minor, into the current directory. kernel-headers is its
 # OWN SRPM whose version tracks the upstream linux release line (e.g. 7.0.x),
@@ -335,6 +370,79 @@ build_jobs() {
     jobs="${cpus}"
     [ "${mem_jobs}" -lt "${jobs}" ] && jobs="${mem_jobs}"
     printf '%s' "${jobs}"
+}
+
+# --- initramfs -----------------------------------------------------------------
+
+# Make sure the kernel can find modprobe. Kernel-initiated module loading
+# (request_module: filesystems on mount, dm-crypt, nftables, crypto) execs the
+# path in CONFIG_MODPROBE_PATH. Fedora kernels say /usr/bin/modprobe (merged
+# sbin); el<N> has it only in /usr/sbin, and the failure is silent: boot once died
+# at "unknown filesystem type 'xfs'" (2026-07-04, :lts-vanilla-rt). The base links
+# the path only in its own Fedora-kernel images, not in the CentOS-kernel `lts`
+# image we build on, so this has to stay for as long as we swap the kernel.
+link_kernel_modprobe() {
+    local kver="$1" path
+    path="$(sed -nE 's/^CONFIG_MODPROBE_PATH="([^"]+)"$/\1/p' "/usr/lib/modules/${kver}/config")"
+    [ -n "${path}" ] || { echo "FATAL: no CONFIG_MODPROBE_PATH in the config of ${kver}"; exit 1; }
+    if [ ! -x "${path}" ]; then
+        ln -sr /usr/bin/kmod "${path}"
+        echo "modprobe: ${kver} expects ${path}; linked to /usr/bin/kmod"
+    fi
+    "${path}" --version >/dev/null || { echo "FATAL: ${path} does not run"; exit 1; }
+    KERNEL_MODPROBE="${path}"
+}
+
+# Regenerate the initramfs for a swapped kernel WITH lvm support. bootc/ostree
+# systems boot from an initramfs; when we replace the kernel (or a module in it) we
+# must build a matching one. Force lvm + the dm/storage stack so an LVM root comes
+# up, and stay --no-hostonly so the image is portable.
+regen_initramfs() {
+    local kver="$1" img="/usr/lib/modules/$1/initramfs.img" files
+    echo "--- regenerating initramfs for ${kver} (lvm/storage) ---"
+    test -d "/usr/lib/modules/${kver}" \
+        || { echo "FATAL: /usr/lib/modules/${kver} missing; cannot build initramfs"; exit 1; }
+    link_kernel_modprobe "${kver}"
+    dracut --force --no-hostonly --add "lvm dm" --install "${KERNEL_MODPROBE}" \
+        --kver "${kver}" "${img}" \
+        || { echo "FATAL: dracut failed for ${kver}"; exit 1; }
+    test -s "${img}" || { echo "FATAL: initramfs.img not produced for ${kver}"; exit 1; }
+    # The same modprobe path has to work inside the initramfs, directly or through
+    # a merged-sbin directory link.
+    files="$(lsinitrd "${img}")"
+    grep -qE "( |/)${KERNEL_MODPROBE#/}( |\$)" <<<"${files}" \
+        || grep -qE " usr/bin -> |( )usr/sbin -> bin" <<<"${files}" \
+        || { echo "FATAL: initramfs for ${kver} has no ${KERNEL_MODPROBE}"; exit 1; }
+    echo "--- initramfs OK for ${kver} ---"
+}
+
+# --- compiler cache (CI only) --------------------------------------------------
+
+# CI bind-mounts a ccache directory at /ccache (binary + cache, see build.yml).
+# These helpers make the long C builds use it. Nothing of it ends up in the image,
+# and without the mount (a plain `podman build`) both helpers do nothing special.
+
+# Put ccache in front of gcc/g++. Call AFTER ensure_kernel_gcc, which also
+# prepends to PATH: ccache runs the next compiler it finds there.
+enable_ccache() {
+    [ -x /ccache/bin/ccache ] || return 0
+    local c
+    mkdir -p /ccache/links
+    for c in gcc g++ cc c++; do ln -sf ../bin/ccache "/ccache/links/${c}"; done
+    export CCACHE_DIR=/ccache/cache CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=1500M
+    export PATH="/ccache/links:${PATH}"
+    hash -r 2>/dev/null || true
+    echo "ccache: on, compiler $(gcc --version | head -1)" >&2
+}
+
+# Print a fresh, empty build directory for step $1. With ccache the path must be
+# the same in every build, because it is part of the compiler command line.
+build_workdir() {
+    if [ -x /ccache/bin/ccache ]; then
+        rm -rf "/tmp/bfbuild-$1"; mkdir -p "/tmp/bfbuild-$1"; printf '/tmp/bfbuild-%s' "$1"
+    else
+        mktemp -d
+    fi
 }
 
 # --- toolchain alignment for out-of-tree module builds -----------------------

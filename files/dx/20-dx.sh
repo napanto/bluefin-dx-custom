@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # dx privileged-setup hook -- verbatim from the upstream dx overlay
 # (system_files_overrides/dx/usr/share/ublue-os/privileged-setup.hooks.d/20-dx.sh,
-# identical in ublue-os/bluefin-lts and projectbluefin/bluefin-lts). The
-# projectbluefin bases drop it together with the -dx images; we replicate the
+# from ublue-os/bluefin-lts). The plain LTS base does not have it; we replicate the
 # dx overlay (build_files/dx.sh), so we ship the hook too: it creates the
 # docker group and adds wheel users to it on first boot of a deployment.
 

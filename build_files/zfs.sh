@@ -122,9 +122,10 @@ dnf -y install --setopt=install_weak_deps=False zlib-ng-compat-devel \
 # no glibc cascade) via PATH when the kernel needs a newer gcc. No-op on el<N>
 # kernels (built with the el gcc already present).
 ensure_kernel_gcc "${KVER}" || true
+enable_ccache
 
 # Work in a scratch dir (cleaned up at the end).
-WORK="$(mktemp -d)"; cd "${WORK}"
+WORK="$(build_workdir zfs)"; cd "${WORK}"
 
 # Shallow-clone the chosen OpenZFS ref. For a tag this is one commit; for master
 # we take the tip (Linux-Maximum already checked to cover this kernel).
@@ -143,7 +144,7 @@ cd zfs
 # matches ${KVER}, and install userspace under /usr (sbindir=/usr/sbin etc.) so
 # the zfs/zpool CLIs land on PATH. Passing --with-linux makes configure build
 # BOTH the userspace and the kernel module (config=all, the default here).
-# AUTOPOINT=true: on the projectbluefin base, autoreconf sees OpenZFS's bundled
+# AUTOPOINT=true: on the Bluefin LTS base, autoreconf sees OpenZFS's bundled
 # config/gettext.m4 stub (AM_GNU_GETTEXT) and runs autopoint, which FATALs on
 # the missing AM_GNU_GETTEXT_VERSION ("Missing version" -- first hit 2026-07-17
 # on :lts-rt after the base migration; the old ublue-os dx base didn't trigger

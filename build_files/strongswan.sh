@@ -75,7 +75,7 @@ SS_PATCHES=("${SCRIPT_DIR}"/patches/strongswan-*.patch)
 
 EL="$(el_version)"
 JOBS="$(build_jobs)"
-WORK="$(mktemp -d)"; cd "${WORK}"
+WORK="$(build_workdir strongswan)"; cd "${WORK}"
 TOP="${WORK}/rpmbuild"
 install -d "${TOP}/SOURCES" "${TOP}/SPECS"
 
@@ -122,6 +122,7 @@ rm -rf "${WORK}/strongswan-${SS_VER}"
 
 # --- build -----------------------------------------------------------------------
 dnf -y builddep --setopt=install_weak_deps=False "${SPEC}"
+enable_ccache
 rpmbuild \
     --nocheck \
     --define "_topdir ${TOP}" \

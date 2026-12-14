@@ -56,8 +56,7 @@ case "${FLAVOR}" in
 
         write_fedora_repo flvmfix "${FREL}"
         WORK="$(mktemp -d)"; cd "${WORK}"
-        dnf download -y --nogpgcheck --arch="${ARCH}" \
-            --disablerepo='*' --enablerepo='flvmfix*' llvm-libs \
+        fedora_fetch "${FREL}" . llvm-libs \
             || { echo "FATAL: cannot download fc${FREL} llvm-libs"; exit 1; }
         # patchelf is only a build tool: unpack it here, do not install it.
         dnf download -y --arch="${ARCH}" patchelf \
@@ -129,8 +128,7 @@ case "${FLAVOR}" in
                     [ -n "${pkg}" ] \
                         || { echo "FATAL: neither el<N> nor fc${FREL} provides ${so}, which perf needs"; exit 1; }
                     echo "perf: ${so} -> fc${FREL} package ${pkg}"
-                    dnf download -y --nogpgcheck --arch="${ARCH},noarch" \
-                        --disablerepo='*' --enablerepo='flvmfix*' "${pkg}" \
+                    fedora_fetch "${FREL}" . "${pkg}" \
                         || { echo "FATAL: cannot download fc${FREL} ${pkg} (provides ${so})"; exit 1; }
                     dnf -y install --setopt=install_weak_deps=False ./"${pkg}"-*.rpm \
                         || { echo "FATAL: cannot install fc${FREL} ${pkg} (provides ${so})"; exit 1; }

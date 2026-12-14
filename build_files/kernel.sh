@@ -9,11 +9,8 @@
 # Dispatches on $KERNEL_FLAVOR (passed as ARG -> ENV from the Containerfile):
 #
 #   stock       the ORIGINAL CentOS Stream el<N> kernel (6.12.x on el10),
-#               ENFORCED. The projectbluefin bases currently ship a FEDORA
-#               ("coreos-stable") kernel in most tags while the maintainers
-#               sort out their tag scheme (j0rge, 2026-07-18: "6.12 will stick
-#               around, I just need to sort out some tag business"); stock
-#               must not depend on which base tag carries which kernel. If the
+#               ENFORCED: it must not depend on which kernel the base tag
+#               carries (the 2026-07..12 base shipped a Fedora one). If the
 #               base kernel is already el<N>: keep it untouched (the original
 #               no-swap behavior; base kmod-zfs kept). Otherwise: erase the
 #               Fedora kernel and install the plain CentOS `kernel` from the
@@ -87,35 +84,12 @@ drop_zfs() {
     echo "--- base zfs removed (rebuild deferred to zfs.sh) ---"
 }
 
-# ---------------------------------------------------------------------------
-# Shared helper: regenerate the initramfs for a swapped kernel WITH lvm support.
-# bootc/ostree systems boot from an initramfs; when we replace the kernel we
-# must build a matching one. Force lvm + the usual storage dracut modules so an
-# LVM root comes up.
-# ---------------------------------------------------------------------------
-regen_initramfs() {
-    local kver="$1"
-    echo "--- regenerating initramfs for ${kver} (lvm/storage) ---"
-    test -d "/usr/lib/modules/${kver}" \
-        || { echo "FATAL: /usr/lib/modules/${kver} missing; cannot build initramfs"; exit 1; }
-    # --no-hostonly so the image is portable; pull in lvm + the dm/storage stack.
-    dracut --force --no-hostonly \
-        --add "lvm dm" \
-        --kver "${kver}" \
-        "/usr/lib/modules/${kver}/initramfs.img" \
-        || { echo "FATAL: dracut failed for ${kver}"; exit 1; }
-    test -s "/usr/lib/modules/${kver}/initramfs.img" \
-        || { echo "FATAL: initramfs.img not produced for ${kver}"; exit 1; }
-    echo "--- initramfs OK for ${kver} ---"
-}
-
 # ===========================================================================
 # FLAVOR: stock -- the ORIGINAL CentOS el<N> kernel, enforced.
 #
-# Upstream (projectbluefin) currently ships a Fedora "coreos-stable" kernel in
-# most bluefin-lts tags while the tag scheme is being reorganized (maintainer,
-# 2026-07-18: 6.12 stays -- "it's our only guaranteed ZFS" -- pending "tag
-# business"). stock must therefore not trust the base tag's kernel:
+# The base (ublue-os/bluefin:lts) ships exactly that kernel, so normally there is
+# nothing to swap. The previous base shipped a Fedora kernel under the same kind of
+# tag, so stock still does not trust it:
 #   * base kernel already el<N>  -> keep untouched (original no-swap behavior;
 #     el perf at the kernel's NEVRA; base kmod-zfs kept).
 #   * base kernel is anything else (fc coreos-stable) -> erase it and install
@@ -231,11 +205,10 @@ flavor_stock() {
 # latest-stable Fedora kernel (fc<latest>), and align the kernel-coupled
 # userspace to that same fc<latest> NEVRA.
 #
-# The projectbluefin bluefin-lts base grafts a Fedora ("coreos-stable") kernel
-# onto the el<N> userspace, but pins it to whatever release/build upstream
-# validated (which can lag the newest Fedora GA and its kernel line). hwe wants
+# The base ships the CentOS kernel (upstream's own lts-hwe tag pins whatever Fedora
+# kernel they validated, which can lag). hwe wants
 # the LATEST stable Fedora kernel, detected dynamically -- never hardcoded. So
-# we replace the kernel: erase the inherited Fedora kernel, install the
+# we replace the kernel: erase the inherited kernel, install the
 # fc<latest> kernel set + -devel from Koji, versionlock, and regenerate the
 # initramfs. (When the base kernel already IS the latest there's nothing to
 # erase-swap in practice, but the same path keeps the userspace aligned.)
@@ -289,15 +262,16 @@ flavor_hwe() {
     # libpfm is the only resolvable dep perf needs (perf needs libpfm.so.4).
     dnf -y install --setopt=install_weak_deps=False libpfm
 
-    # ERASE the inherited Fedora kernel packages so the fc<latest> set installs
-    # cleanly with no NEVR collision. Match any Fedora-tagged kernel pkg (.fcNN),
-    # exclude the target NEVRA. rpm -e --nodeps so dnf's resolver can't cascade.
+    # ERASE the inherited kernel packages so the fc<latest> set installs cleanly
+    # and stays the only kernel. The base's kernel is the CentOS one (.el<N>); match
+    # a Fedora one (.fcNN) too, as older bases shipped it. Exclude the target NEVRA.
+    # rpm -e --nodeps so dnf's resolver can't cascade.
     local old_kernel
     old_kernel="$(rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' \
         | grep -E '^kernel(-core|-modules|-modules-core|-modules-extra|-devel|-devel-matched|-uki-virt)?-[0-9]' \
-        | grep -E '\.fc[0-9]+' | grep -v -- "-${NEW_KVER}\." || true)"
+        | grep -E "\.(el${EL}|fc[0-9]+)" | grep -v -- "-${NEW_KVER}\$" || true)"
     if [ -n "${old_kernel}" ]; then
-        echo "erasing inherited Fedora kernel pkgs:"; printf '  %s\n' ${old_kernel}
+        echo "erasing inherited kernel pkgs:"; printf '  %s\n' ${old_kernel}
         # shellcheck disable=SC2086
         rpm -e --nodeps ${old_kernel} || true
     fi
@@ -532,9 +506,8 @@ EOF
         || { echo "FATAL: cannot download vanilla ${KPKG} ${VKVER} RPMs"; exit 1; }
 
     # Erase the base kernel packages FIRST (so the local kernel install has no
-    # NEVR collision). The projectbluefin base ships a FEDORA (.fcNN) kernel --
-    # the old ublue-os base shipped .el<N> -- so match ANY non-vanilla dist tag
-    # rather than assuming .el. rpm -e --nodeps (NOT dnf remove) so dnf's
+    # NEVR collision). Bases have shipped both .el<N> and Fedora (.fcNN) kernels, so
+    # match either. rpm -e --nodeps (NOT dnf remove) so dnf's
     # resolver can't cascade-remove anything else.
     local stock_kernel
     stock_kernel="$(rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' \
