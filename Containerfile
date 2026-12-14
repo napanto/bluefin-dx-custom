@@ -60,6 +60,8 @@ ARG BASE_IMAGE=ghcr.io/ublue-os/bluefin:lts
 # read it before bumping.
 FROM ${BASE_IMAGE} AS waypipe-build
 COPY build_files/lib.sh build_files/waypipe.sh /tmp/build_files/
+# The base ships an EMPTY /var; see the /var note in the final stage.
+RUN install -d -m0700 /var/roothome && install -d -m1777 /var/tmp
 RUN --mount=type=cache,target=/var/cache/dnf \
     chmod +x /tmp/build_files/waypipe.sh && /tmp/build_files/waypipe.sh
 
@@ -80,6 +82,12 @@ ENV KERNEL_FLAVOR=${KERNEL_FLAVOR}
 # BUILD time, which fails through the symlink. Replace /opt with a real dir so
 # dnf can populate it; bootc re-applies /var/opt on deploy, so this is build-only.
 RUN if [ -L /opt ]; then rm -f /opt && mkdir -p /opt; fi
+
+# ### /var (build-time): the base ships it EMPTY, as a bootc image should. But
+# /root is a link to /var/roothome and dracut works in /var/tmp, so without these
+# two directories cargo, git and dracut fail during the build. On a host,
+# systemd-tmpfiles creates them; the finalize step removes them again.
+RUN install -d -m0700 /var/roothome && install -d -m1777 /var/tmp
 
 # Bring in the centralized build scripts and the udev rules used by all variants.
 COPY build_files/ /tmp/build_files/
@@ -306,6 +314,10 @@ RUN rm -rf /tmp/build_files && \
 # the same one. The base fills it by accident since lts.20261203 (ublue-os/
 # bluefin-lts#2341), and any systemd update in our own steps would do it too.
 RUN : > /etc/machine-id
+
+# /var belongs to the host: bootc copies the image's /var only on a first install
+# and never updates it, so nothing there can be relied on (bootc lint warns too).
+RUN rm -rf /var/roothome /var/tmp
 
 RUN bootc container lint
 
