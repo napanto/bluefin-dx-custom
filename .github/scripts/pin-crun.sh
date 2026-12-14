@@ -5,7 +5,7 @@ set -euxo pipefail
 CRUN_VERSION="1.28"
 dest="${RUNNER_TEMP}/crun/crun"
 mkdir -p "${RUNNER_TEMP}/crun" "${HOME}/.config/containers"
-curl -fL --retry 3 --retry-delay 2 -o "${dest}" \
+curl -fL --retry 5 --retry-all-errors --retry-delay 5 -o "${dest}" \
   "https://github.com/containers/crun/releases/download/${CRUN_VERSION}/crun-${CRUN_VERSION}-linux-amd64"
 chmod +x "${dest}"
 "${dest}" --version

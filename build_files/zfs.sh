@@ -95,8 +95,13 @@ fi
 
 # Pick the OpenZFS ref that supports this kernel (stable if possible, else master,
 # else give up cleanly).
-ZREF="$(openzfs_ref_for_kernel "${KMM}")" \
-    || zfs_giveup "no_openzfs_ref_supports_kernel_${KMM}"
+rc=0; ZREF="$(openzfs_ref_for_kernel "${KMM}")" || rc=$?
+case "${rc}" in
+    0) ;;
+    1) zfs_giveup "no_openzfs_ref_supports_kernel_${KMM}" ;;
+    *) echo "FATAL: cannot find out which OpenZFS supports ${KMM}; not shipping an image without ZFS over that"
+       exit 1 ;;
+esac
 echo "--- building OpenZFS ${ZREF} against /usr/src/kernels/${KVER} ---"
 
 test -d "/usr/src/kernels/${KVER}" \

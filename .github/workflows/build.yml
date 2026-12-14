@@ -144,7 +144,7 @@ jobs:
             --env KERNEL_FLAVOR="${{ matrix.flavor }}" "${BASE}" \
             bash -c 'cp -r /src /tmp/build_files && exec bash /tmp/build_files/prebuild.sh ${{ matrix.parts }}'
           rm prebuilt/BASE
-          CCACHE_DIR="${PWD}/ccache/cache" ccache/bin/ccache --show-stats
+          CCACHE_DIR="${PWD}/ccache/cache" ccache/bin/ccache --show-stats || true
       - name: Hand over the results
         uses: actions/upload-artifact@v7
         with:
@@ -441,7 +441,7 @@ jobs:
             -t "${IMAGE_NAME}:${DATE_TAG}" \
             -f Containerfile .
           echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
-          CCACHE_DIR="${PWD}/ccache/cache" ccache/bin/ccache --show-stats
+          CCACHE_DIR="${PWD}/ccache/cache" ccache/bin/ccache --show-stats || true
 
       # Record the kernel in the image's ostree.linux label (the ublue convention).
       # plan-variants.py reads it back to see whether a newer kernel is out. It is

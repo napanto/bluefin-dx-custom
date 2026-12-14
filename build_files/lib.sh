@@ -591,42 +591,36 @@ openzfs_linux_max() {
     printf '%s' "${m}"
 }
 
-# Echo the latest STABLE (non-prerelease) OpenZFS release tag (e.g. zfs-2.4.3),
-# from the GitHub releases API. FATAL if it can't resolve one.
+# Echo the latest STABLE OpenZFS release tag (e.g. zfs-2.4.3), from the repository's
+# tags. Release candidates (zfs-x.y.z-rcN) do not match, and zfs-x.y.99 only marks
+# the start of a development series. Not from the GitHub API:
+# anonymous API calls are limited per address, and CI runners share theirs.
 openzfs_latest_stable_tag() {
-    local t
-    t="$(curl -fsSL --retry 3 'https://api.github.com/repos/openzfs/zfs/releases?per_page=30' 2>/dev/null \
-         | python3 -c '
-import sys, json
-try:
-    rels = json.load(sys.stdin)
-except Exception:
-    sys.exit(1)
-cands = [r["tag_name"] for r in rels
-         if not r.get("prerelease") and not r.get("draft")
-         and r.get("tag_name", "").startswith("zfs-")]
-def key(t):
-    import re
-    return [int(x) for x in re.findall(r"\d+", t)]
-cands.sort(key=key)
-print(cands[-1] if cands else "")
-' 2>/dev/null)"
-    [ -n "${t}" ] || { echo "FATAL: cannot resolve latest stable OpenZFS tag from GitHub API" >&2; return 1; }
-    printf '%s' "${t}"
+    local t i
+    for i in 1 2 3; do
+        t="$(git ls-remote --tags --refs https://github.com/openzfs/zfs.git 'zfs-*' 2>/dev/null \
+             | sed 's|.*refs/tags/||' | grep -xE 'zfs-[0-9]+\.[0-9]+\.[0-9]+' | grep -v '\.99$' \
+             | sort -V | tail -1)" || true
+        [ -n "${t}" ] && { printf '%s' "${t}"; return 0; }
+        sleep $((i * 10))
+    done
+    echo "FATAL: cannot read the OpenZFS tags from GitHub" >&2
+    return 1
 }
 
 # Pick the OpenZFS git ref that SUPPORTS kernel major.minor $1.
 # Strategy: prefer the latest STABLE release if its Linux-Maximum >= the kernel's
 # major.minor; otherwise fall back to `master` if ITS Linux-Maximum >= the kernel.
 # If even master can't support the kernel, echo nothing and return 1 (caller must
-# feasibility-gate: skip ZFS for that variant, do NOT fake it).
+# feasibility-gate: skip ZFS for that variant, do NOT fake it). Return 2 if that could
+# not be determined: a network problem must not look like "ZFS is not supported".
 #
 # Args: <kernel-major.minor e.g. 7.0>  -> echoes a usable ref, or fails.
 openzfs_ref_for_kernel() {
     local kmm="$1" stable smax mmax
-    stable="$(openzfs_latest_stable_tag)" || return 1
+    stable="$(openzfs_latest_stable_tag)" || return 2
     smax="$(openzfs_linux_max "${stable}")" \
-        || { echo "FATAL: cannot read Linux-Maximum from ${stable} META" >&2; return 1; }
+        || { echo "FATAL: cannot read Linux-Maximum from ${stable} META" >&2; return 2; }
     # stable supports it?  kmm <= smax
     if [ "$(ver_cmp "${kmm}" "${smax}")" != "1" ]; then
         echo "OpenZFS: kernel ${kmm} <= ${stable} Linux-Maximum ${smax} -> using ${stable}" >&2
@@ -634,7 +628,7 @@ openzfs_ref_for_kernel() {
     fi
     # else try master.
     mmax="$(openzfs_linux_max master)" \
-        || { echo "FATAL: cannot read Linux-Maximum from master META" >&2; return 1; }
+        || { echo "FATAL: cannot read Linux-Maximum from master META" >&2; return 2; }
     if [ "$(ver_cmp "${kmm}" "${mmax}")" != "1" ]; then
         echo "OpenZFS: kernel ${kmm} > stable max ${smax} but <= master Linux-Maximum ${mmax} -> using master" >&2
         printf '%s' master; return 0
