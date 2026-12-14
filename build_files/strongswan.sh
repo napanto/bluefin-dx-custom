@@ -123,12 +123,17 @@ rm -rf "${WORK}/strongswan-${SS_VER}"
 # --- build -----------------------------------------------------------------------
 dnf -y builddep --setopt=install_weak_deps=False "${SPEC}"
 enable_ccache
+# The build deps above are installed either way, so the image has the same packages
+# with or without a prebuilt RPM.
+KEY="$(prebuilt_key strongswan "${SRPM}")"
+if ! prebuilt_restore strongswan "${KEY}" "${TOP}/RPMS"; then
 rpmbuild \
     --nocheck \
     --define "_topdir ${TOP}" \
     --define "dist .${DIST_MARK}.el${EL}" \
     --define "_smp_build_ncpus ${JOBS}" \
     -bb "${SPEC}"
+fi
 
 RPMS=()
 for name in strongswan strongswan-charon-nm; do
@@ -138,6 +143,7 @@ for name in strongswan strongswan-charon-nm; do
     RPMS+=("${f}")
 done
 echo "built: ${RPMS[*]}"
+prebuilt_finish strongswan "${KEY}" "${TOP}/RPMS"
 
 if [ -n "${STRONGSWAN_RPM_OUTDIR:-}" ]; then
     install -d -m0755 "${STRONGSWAN_RPM_OUTDIR}"

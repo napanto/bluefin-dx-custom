@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Choose which image variants a CI run builds, and print the matrix as JSON.
+"""Choose which image variants a CI run builds.
+
+Prints GITHUB_OUTPUT lines: `matrix` (the variants), `prebuild` (the parts to compile
+ahead, see build_files/prebuild.sh) and `base` (digest of the amd64 base image).
 
 Manual runs and pushes build what they were asked for. A SCHEDULED run builds a
 variant only when the result would differ from the published image:
@@ -105,29 +108,45 @@ def reason_to_build(variant, image, base):
     return None
 
 
+def prebuild_jobs(variants, base):
+    """One job per machine. Without a known base there is nothing to key on."""
+    if not variants or not base:
+        return []
+    jobs = [{"name": "common", "flavor": "stock", "parts": "strongswan grd waypipe"}]
+    for v in variants:
+        # stock keeps the base's own kernel and ZFS module.
+        if v["flavor"] != "stock":
+            jobs.append({"name": f"{v['tag']}-zfs", "flavor": v["flavor"], "parts": "zfs"})
+        if v["flavor"] in ("vanilla", "vanilla-rt"):
+            jobs.append({"name": f"{v['tag']}-gpu", "flavor": v["flavor"], "parts": "gpu"})
+    return jobs
+
+
 def main():
     wanted = os.environ.get("VARIANT") or "all"
     selected = [v for v in VARIANTS if wanted in ("all", v["tag"])]
     if not selected:
         sys.exit(f"FATAL: unknown variant '{wanted}'")
-    if os.environ.get("EVENT") == "schedule":
-        try:
-            base = base_digest(os.environ["BASE"])
-        except Exception as e:  # noqa: BLE001 -- any doubt means: build
-            print(f"cannot read the base ({e!r}): building everything", file=sys.stderr)
-        else:
-            keep = []
-            for v in selected:
-                try:
-                    why = reason_to_build(v, os.environ["IMAGE"], base)
-                except Exception as e:  # noqa: BLE001
-                    why = f"cannot compare with the published image ({e!r})"
-                print(f"{v['tag']}: " + (f"BUILD, {why}" if why else "up to date, skipped"),
-                      file=sys.stderr)
-                if why:
-                    keep.append(v)
-            selected = keep
-    print(json.dumps(selected, separators=(",", ":")))
+    try:
+        base = base_digest(os.environ["BASE"])
+    except Exception as e:  # noqa: BLE001 -- any doubt means: build
+        print(f"cannot read the base ({e!r}): building everything", file=sys.stderr)
+        base = ""
+    if os.environ.get("EVENT") == "schedule" and base:
+        keep = []
+        for v in selected:
+            try:
+                why = reason_to_build(v, os.environ["IMAGE"], base)
+            except Exception as e:  # noqa: BLE001
+                why = f"cannot compare with the published image ({e!r})"
+            print(f"{v['tag']}: " + (f"BUILD, {why}" if why else "up to date, skipped"),
+                  file=sys.stderr)
+            if why:
+                keep.append(v)
+        selected = keep
+    for key, value in (("matrix", selected), ("prebuild", prebuild_jobs(selected, base))):
+        print(f"{key}={json.dumps(value, separators=(',', ':'))}")
+    print(f"base={base}")
 
 
 if __name__ == "__main__":

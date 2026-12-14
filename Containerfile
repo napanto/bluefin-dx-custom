@@ -59,7 +59,8 @@ ARG BASE_IMAGE=ghcr.io/ublue-os/bluefin:lts
 # wire-compatible with the CLIENT's waypipe") lives in build_files/waypipe.sh --
 # read it before bumping.
 FROM ${BASE_IMAGE} AS waypipe-build
-COPY build_files/lib.sh build_files/waypipe.sh /tmp/build_files/
+# All of build_files, not only waypipe.sh: the prebuilt key covers every script.
+COPY build_files/ /tmp/build_files/
 # The base ships an EMPTY /var; see the /var note in the final stage.
 RUN install -d -m0700 /var/roothome && install -d -m1777 /var/tmp
 RUN --mount=type=cache,target=/var/cache/dnf \

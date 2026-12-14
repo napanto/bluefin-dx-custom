@@ -88,6 +88,11 @@ dsk_status() { echo "DRM_SCHED_KTHREAD_STATUS flavor=${KERNEL_FLAVOR:-?} kernel=
 
 dsk_giveup() {
     local why="${1:-unknown}"
+    if [ -n "${KEY:-}" ] && [ "${PREBUILD:-0}" = 1 ]; then
+        rm -rf "${OUT}"; mkdir -p "${OUT}"
+        echo "${why}" > "${OUT}/giveup"
+        prebuilt_finish gpu "${KEY}" "${OUT}"
+    fi
     if [ "${DSK_REQUIRE}" = "1" ]; then
         dsk_status "result=failed reason=${why}"
         echo "FATAL: drm-sched-kthread is required (DRM_SCHED_KTHREAD_REQUIRE=1) but ${why}"
@@ -134,6 +139,20 @@ enable_ccache
 JOBS="$(build_jobs)"
 WORK="$(build_workdir drm)"
 SRC="${WORK}/linux-${TARV}"
+# The build's three products: gpu-sched.ko, amdgpu.ko, gpu-sched.symvers.
+OUT="${WORK}/out"
+KEY="$(prebuilt_key gpu "${KVER}" "${TARV}")"
+HDR="${KDIR}/include/drm/gpu_scheduler.h"
+MIRRORED=()
+restore_kdir() {
+    [ -f "${WORK}/gpu_scheduler.h.orig" ] && install -m0644 "${WORK}/gpu_scheduler.h.orig" "${HDR}"
+    for f in "${MIRRORED[@]:-}"; do [ -n "${f}" ] && rm -f "${f}"; done
+    return 0   # with a prebuilt part there is nothing to restore
+}
+
+if prebuilt_restore gpu "${KEY}" "${OUT}"; then
+    if [ -s "${OUT}/giveup" ]; then dsk_giveup "$(cat "${OUT}/giveup")"; fi
+else
 
 # --- fetch + extract only the driver dirs the patches touch ------------------
 cd "${WORK}"
@@ -176,12 +195,6 @@ fi
 #    kernel-devel ships no driver sources there (else: "gpu_scheduler_trace.h: No
 #    such file or directory"). Back up whatever we overwrite so the shipped
 #    kernel-devel is left pristine.
-HDR="${KDIR}/include/drm/gpu_scheduler.h"
-MIRRORED=()
-restore_kdir() {
-    [ -f "${WORK}/gpu_scheduler.h.orig" ] && install -m0644 "${WORK}/gpu_scheduler.h.orig" "${HDR}"
-    for f in "${MIRRORED[@]:-}"; do [ -n "${f}" ] && rm -f "${f}"; done
-}
 trap 'restore_kdir' EXIT
 
 cp -a "${HDR}" "${WORK}/gpu_scheduler.h.orig"
@@ -205,8 +218,17 @@ make -C "${KDIR}" M="${SRC}/drivers/gpu/drm/amd/amdgpu" \
      modules "-j${JOBS}" \
     || dsk_giveup "module_build_failed:amdgpu"
 
-GSKO="${SRC}/drivers/gpu/drm/scheduler/gpu-sched.ko"
-AMKO="${SRC}/drivers/gpu/drm/amd/amdgpu/amdgpu.ko"
+mkdir -p "${OUT}"
+cp "${SRC}/drivers/gpu/drm/scheduler/gpu-sched.ko" "${SRC}/drivers/gpu/drm/amd/amdgpu/amdgpu.ko" "${OUT}/" \
+    || dsk_giveup "module_missing"
+cp "${SRC}/drivers/gpu/drm/scheduler/Module.symvers" "${OUT}/gpu-sched.symvers"
+# Debug info is ~95% of amdgpu.ko and is dropped before shipping anyway (below).
+strip --strip-debug "${OUT}/gpu-sched.ko" "${OUT}/amdgpu.ko"
+prebuilt_finish gpu "${KEY}" "${OUT}"
+fi
+
+GSKO="${OUT}/gpu-sched.ko"
+AMKO="${OUT}/amdgpu.ko"
 test -f "${GSKO}" || dsk_giveup "module_missing:gpu-sched.ko"
 test -f "${AMKO}" || dsk_giveup "module_missing:amdgpu.ko"
 
@@ -222,7 +244,7 @@ modinfo "${AMKO}" | grep -qiE '^parm:[[:space:]]*submit_kthread' \
     || dsk_giveup "verify_failed:amdgpu_no_submit_kthread_param"
 modinfo "${GSKO}" | grep -qiE '^parm:[[:space:]]*kthread_cpus' \
     || dsk_giveup "verify_failed:gpu-sched_no_kthread_cpus_param"
-grep -q drm_sched_kthread_apply_cpus "${SRC}/drivers/gpu/drm/scheduler/Module.symvers" \
+grep -q drm_sched_kthread_apply_cpus "${OUT}/gpu-sched.symvers" \
     || dsk_giveup "verify_failed:missing_drm_sched_kthread_apply_cpus_export"
 
 # ---------------------------------------------------------------------------

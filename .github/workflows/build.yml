@@ -48,6 +48,8 @@ jobs:
       packages: write # only to check that the images can be published
     outputs:
       matrix: ${{ steps.m.outputs.matrix }}
+      prebuild: ${{ steps.m.outputs.prebuild }}
+      base: ${{ steps.m.outputs.base }}
     steps:
       # ALL variants build on ghcr.io/ublue-os/bluefin:lts (the developer tools come
       # from build_files/dx.sh); the tag is resolved to a digest at build time by the
@@ -83,9 +85,7 @@ jobs:
           BASE: ghcr.io/ublue-os/bluefin:lts
         run: |
           set -euo pipefail
-          m="$(python3 .github/scripts/plan-variants.py)"
-          echo "matrix=${m}" >> "$GITHUB_OUTPUT"
-          jq . <<<"${m}"
+          python3 .github/scripts/plan-variants.py | tee -a "$GITHUB_OUTPUT"
       # The package must list this repository under "Manage Actions access" with role
       # Write. Find out now, not at the push after the whole build. Starting an
       # upload and leaving it unfinished stores nothing.
@@ -103,10 +103,67 @@ jobs:
             echo "https://github.com/users/${{ github.repository_owner }}/packages/container/bluefin-dx-custom/settings"
             exit 1; }
 
+  # The long compilations, each on its own machine, before the images: what all
+  # variants share (once instead of five times), OpenZFS, and the patched GPU modules.
+  # An image build uses a result only if base, scripts and kernel match exactly and
+  # compiles by itself otherwise, so a failure here is not fatal. See lib.sh
+  # ("prebuilt parts") and build_files/prebuild.sh.
+  prebuild:
+    name: prebuild ${{ matrix.name }}
+    needs: plan
+    if: needs.plan.outputs.prebuild != '[]'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.prebuild) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Pin OCI runtime (crun)
+        run: bash .github/scripts/pin-crun.sh
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ccache/cache
+          key: ccache-pre-${{ matrix.name }}-${{ github.run_id }}
+          restore-keys: ccache-pre-${{ matrix.name }}-
+      - name: Install ccache
+        run: bash .github/scripts/install-ccache.sh
+      - name: Compile ${{ matrix.parts }}
+        env:
+          BASE: ghcr.io/ublue-os/bluefin@${{ needs.plan.outputs.base }}
+        run: |
+          set -euxo pipefail
+          mkdir -p prebuilt
+          echo "${{ needs.plan.outputs.base }}" > prebuilt/BASE
+          podman run --rm --security-opt label=disable \
+            --volume "${PWD}/build_files:/src:ro" --volume "${PWD}/ccache:/ccache" \
+            --volume "${PWD}/prebuilt:/prebuilt" \
+            --env KERNEL_FLAVOR="${{ matrix.flavor }}" "${BASE}" \
+            bash -c 'cp -r /src /tmp/build_files && exec bash /tmp/build_files/prebuild.sh ${{ matrix.parts }}'
+          rm prebuilt/BASE
+          CCACHE_DIR="${PWD}/ccache/cache" ccache/bin/ccache --show-stats
+      - name: Hand over the results
+        uses: actions/upload-artifact@v7
+        with:
+          name: prebuilt-${{ matrix.name }}
+          path: prebuilt/
+          retention-days: 1
+          compression-level: 1
+      - name: Save compiler cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ccache/cache
+          key: ccache-pre-${{ matrix.name }}-${{ github.run_id }}
+
   build:
     name: ${{ matrix.tag }}
-    needs: plan
-    if: needs.plan.outputs.matrix != '[]'
+    needs: [plan, prebuild]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -238,20 +295,7 @@ jobs:
       # the build stops depending on which runner image we happen to land on.
       # Delete once the runner image ships a crun matching its podman.
       - name: Pin OCI runtime (crun)
-        env:
-          CRUN_VERSION: "1.28"
-        run: |
-          set -euxo pipefail
-          dest="${RUNNER_TEMP}/crun/crun"
-          mkdir -p "${RUNNER_TEMP}/crun" "${HOME}/.config/containers"
-          curl -fL --retry 3 --retry-delay 2 -o "${dest}" \
-            "https://github.com/containers/crun/releases/download/${CRUN_VERSION}/crun-${CRUN_VERSION}-linux-amd64"
-          chmod +x "${dest}"
-          "${dest}" --version
-          printf '[engine]\nruntime = "crun"\n\n[engine.runtimes]\ncrun = ["%s"]\n' \
-            "${dest}" > "${HOME}/.config/containers/containers.conf"
-          # Fail here, not 20 minutes into the build, if the override didn't take.
-          podman info --format '{{.Host.OCIRuntime.Path}}' | grep -qF "${dest}"
+        run: bash .github/scripts/pin-crun.sh
       # WORKAROUND-END: runner-crun-ociversion
 
       # WORKAROUND-BEGIN: base-rpmdb-corruption
@@ -335,19 +379,21 @@ jobs:
           key: ccache-${{ matrix.tag }}-${{ github.run_id }}
           restore-keys: ccache-${{ matrix.tag }}-
       - name: Install ccache
-        env:
-          CCACHE_VERSION: "4.14.4"
-          CCACHE_SHA256: fd8e69ccb112308b60e4d2af96dab4f862f92118d115a10510bd6bfd8f52285b
-        run: |
-          set -euxo pipefail
-          n="ccache-${CCACHE_VERSION}-linux-x86_64-musl-static"
-          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/ccache.tar.xz" \
-            "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/${n}.tar.xz"
-          echo "${CCACHE_SHA256}  ${RUNNER_TEMP}/ccache.tar.xz" | sha256sum -c -
-          mkdir -p ccache/bin ccache/cache
-          tar -xJf "${RUNNER_TEMP}/ccache.tar.xz" -C "${RUNNER_TEMP}"
-          install -m0755 "${RUNNER_TEMP}/${n}/ccache" ccache/bin/ccache
-          CCACHE_DIR="${PWD}/ccache/cache" ccache/bin/ccache --zero-stats
+        run: bash .github/scripts/install-ccache.sh
+
+      - name: Fetch the prebuilt common parts
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: prebuilt-common
+          path: prebuilt
+      - name: Fetch the prebuilt kernel parts
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: prebuilt-${{ matrix.tag }}-@(zfs|gpu)
+          merge-multiple: true
+          path: prebuilt
 
       # Build with podman/buildah. Tag with both the stable tag and a
       # date-stamped tag so you can roll back to a known-good build.
@@ -371,9 +417,12 @@ jobs:
           BASE_CREATED="$(skopeo inspect --config "docker://${BASE_REF}" 2>/dev/null \
                             | jq -r '.config.Labels["org.opencontainers.image.created"] // .created // empty | sub("\\.[0-9]+"; "")' || true)"
           [ -n "${BASE_CREATED}" ] || BASE_CREATED="unknown"
+          # The base THIS job builds on; the prebuilt parts are keyed on it.
+          mkdir -p prebuilt; echo "${BASE_REF##*@}" > prebuilt/BASE; ls -l prebuilt
           podman build \
             --pull=always \
             --volume "${PWD}/ccache:/ccache" \
+            --volume "${PWD}/prebuilt:/prebuilt:ro" \
             --build-arg BASE_IMAGE="${{ steps.base.outputs.base }}" \
             --build-arg KERNEL_FLAVOR="${{ matrix.flavor }}" \
             --build-arg ZFS_REQUIRE="${{ matrix.zfs_require }}" \

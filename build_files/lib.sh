@@ -402,6 +402,8 @@ regen_initramfs() {
     echo "--- regenerating initramfs for ${kver} (lvm/storage) ---"
     test -d "/usr/lib/modules/${kver}" \
         || { echo "FATAL: /usr/lib/modules/${kver} missing; cannot build initramfs"; exit 1; }
+    # A prebuild container only needs the kernel headers; it never boots.
+    [ "${PREBUILD:-0}" = 1 ] && { echo "--- prebuild: no initramfs ---"; return 0; }
     link_kernel_modprobe "${kver}"
     dracut --force --no-hostonly --add "lvm dm" --install "${KERNEL_MODPROBE}" \
         --kver "${kver}" "${img}" \
@@ -443,6 +445,50 @@ build_workdir() {
     else
         mktemp -d
     fi
+}
+
+# --- prebuilt parts (CI only) ----------------------------------------------------
+
+# The long compilations can run ahead of the image build, on other machines: CI runs
+# build_files/prebuild.sh there (PREBUILD=1) and mounts the results at /prebuilt when
+# it builds the image. The image step uses a part only if its KEY matches: same base
+# image, same scripts and patches, same kernel / source version. Otherwise, or with
+# no /prebuilt at all, it compiles as usual. So a failed or stale prebuild costs time
+# and never changes what ships.
+
+# Print the key of part $1. Further arguments: versions the result depends on.
+prebuilt_key() {
+    local name="$1"; shift
+    { echo "${name}" "$@"
+      cat /prebuilt/BASE
+      ( cd "${SCRIPT_DIR}" && find . -type f \( -name '*.sh' -o -name '*.patch' \) -print0 \
+            | sort -z | xargs -0 sha256sum )
+    } 2>/dev/null | sha256sum | cut -d' ' -f1
+}
+
+# Unpack part $1 with key $2 into directory $3. 0 = done, 1 = not available.
+# A part that could not be built leaves its reason in <dir>/giveup.
+prebuilt_restore() {
+    local name="$1" key="$2" dir="$3"
+    [ "${PREBUILD:-0}" = 1 ] && return 1
+    [ -s "/prebuilt/${name}.key" ] || { echo "PREBUILT ${name}: none, building here"; return 1; }
+    [ "$(cat "/prebuilt/${name}.key")" = "${key}" ] \
+        || { echo "PREBUILT ${name}: stale, building here"; return 1; }
+    mkdir -p "${dir}"
+    tar -C "${dir}" -xf "/prebuilt/${name}.tar" \
+        || { echo "PREBUILT ${name}: unreadable, building here"; rm -rf "${dir}"; return 1; }
+    echo "PREBUILT ${name}: used"
+}
+
+# In a prebuild run: store directory $3 as part $1 with key $2 and end the script.
+# In an image build: do nothing.
+prebuilt_finish() {
+    local name="$1" key="$2" dir="$3"
+    [ "${PREBUILD:-0}" = 1 ] || return 0
+    tar -C "${dir}" -cf "/prebuilt/${name}.tar" .
+    echo "${key}" > "/prebuilt/${name}.key"
+    echo "PREBUILT ${name}: stored ($(du -h "/prebuilt/${name}.tar" | cut -f1))"
+    exit 0
 }
 
 # --- toolchain alignment for out-of-tree module builds -----------------------

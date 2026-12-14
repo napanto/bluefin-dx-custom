@@ -69,6 +69,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "${SCRIPT_DIR}/lib.sh"
 
+# This script's only product is the binary, so a prebuilt one replaces all of it.
+KEY="$(prebuilt_key waypipe)"
+if prebuilt_restore waypipe "${KEY}" /tmp/waypipe-out; then
+    install -D -m0755 /tmp/waypipe-out/waypipe /usr/bin/waypipe
+    rm -rf /tmp/waypipe-out
+    /usr/bin/waypipe --version
+    echo "=== waypipe.sh done (prebuilt) ==="
+    exit 0
+fi
+
 EL="$(el_version)" || { echo "FATAL: cannot derive el version"; exit 1; }
 
 WAYPIPE_REPO="https://gitlab.freedesktop.org/mstoeckl/waypipe"
@@ -244,6 +254,9 @@ for feat in "lz4: true" "zstd: true" "dmabuf: true" "video: false"; do
         || { echo "FATAL: built waypipe does not report '${feat}' -- feature selection did not take effect"; exit 1; }
 done
 
+mkdir -p /tmp/waypipe-out && cp /usr/bin/waypipe /tmp/waypipe-out/
+prebuilt_finish waypipe "${KEY}" /tmp/waypipe-out
+rm -rf /tmp/waypipe-out
 echo "waypipe OK: ${WAYPIPE_TAG} built, stripped and installed to /usr/bin/waypipe"
 cd /; rm -rf "${WORK}"
 dnf clean all

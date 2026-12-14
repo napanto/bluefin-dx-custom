@@ -231,17 +231,21 @@ done
 cp gnome-remote-desktop.spec "${TOP}/SPECS/"
 enable_ccache
 
+KEY="$(prebuilt_key grd "${SRPM}")"
+if ! prebuilt_restore grd "${KEY}" "${TOP}/RPMS"; then
 rpmbuild \
     --define "_topdir ${TOP}" \
     --define "dist .${DIST_MARK}.el${EL}" \
     --define "_smp_build_ncpus ${JOBS}" \
     -bb "${TOP}/SPECS/gnome-remote-desktop.spec"
+fi
 
 GRD_RPM="$(find "${TOP}/RPMS" -type f -name "gnome-remote-desktop-${GRD_VER}-*.rpm" \
            ! -name '*debuginfo*' ! -name '*debugsource*' | head -1)"
 [ -n "${GRD_RPM}" ] \
     || { echo "FATAL: no gnome-remote-desktop RPM produced under ${TOP}/RPMS"; exit 1; }
 echo "built: ${GRD_RPM}"
+prebuilt_finish grd "${KEY}" "${TOP}/RPMS"
 
 # Hand the artifact out (used to apply the same fix live on an already-deployed
 # host via `rpm-ostree override replace`).

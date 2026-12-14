@@ -54,6 +54,11 @@ zfs_status() { echo "ZFS_STATUS flavor=${FLAVOR} kernel=${KVER} $*"; }
 # Soft-fail helper: honor the feasibility gate. With ZFS_REQUIRE=1 this is FATAL.
 zfs_giveup() {
     local why="$1"
+    if [ -n "${KEY:-}" ] && [ "${PREBUILD:-0}" = 1 ]; then
+        rm -rf /tmp/zfs-stage; mkdir -p /tmp/zfs-stage
+        echo "${why}" > /tmp/zfs-stage/giveup
+        prebuilt_finish zfs "${KEY}" /tmp/zfs-stage
+    fi
     if [ "${ZFS_REQUIRE}" = "1" ]; then
         echo "FATAL: ZFS required but unavailable for ${FLAVOR} (${KVER}): ${why}"; exit 1
     fi
@@ -125,6 +130,20 @@ dnf -y install --setopt=install_weak_deps=False zlib-ng-compat-devel \
 ensure_kernel_gcc "${KVER}" || true
 enable_ccache
 
+KEY="$(prebuilt_key zfs "${KVER}" "${ZREF}")"
+if prebuilt_restore zfs "${KEY}" /tmp/zfs-stage; then
+    if [ -s /tmp/zfs-stage/giveup ]; then
+        why="$(cat /tmp/zfs-stage/giveup)"; rm -rf /tmp/zfs-stage
+        zfs_giveup "${why}"
+    fi
+    # Same files `make install` would put there. The directory links of a merged
+    # /usr must stay links, and existing directories keep their mode.
+    tar -C /tmp/zfs-stage -cf - . \
+        | tar -C / --keep-directory-symlink --no-overwrite-dir -xf - \
+        || { echo "FATAL: cannot install the prebuilt ZFS"; exit 1; }
+    rm -rf /tmp/zfs-stage
+    ldconfig
+else
 # Work in a scratch dir (cleaned up at the end).
 WORK="$(build_workdir zfs)"; cd "${WORK}"
 
@@ -173,6 +192,10 @@ fi
 # Install userspace + the kernel module. `make install` installs both: the
 # userspace under --prefix, and the kmod under $(prefix)/lib/modules/${KVER}/extra
 # (i.e. /usr/lib/modules/${KVER}/extra/, since prefix=/usr).
+if [ "${PREBUILD:-0}" = 1 ]; then
+    make install DESTDIR=/tmp/zfs-stage || zfs_giveup "zfs_make_install_failed"
+    prebuilt_finish zfs "${KEY}" /tmp/zfs-stage
+fi
 # DONT_DELETE_MODULES_FILES: with DESTDIR set, OpenZFS assumes it is filling a
 # package root and deletes every modules.* file of the kernel. depmod (below) brings
 # most of them back, but not modules.builtin, modules.order and the like, and then
@@ -181,6 +204,7 @@ make install DESTDIR=/ DONT_DELETE_MODULES_FILES=1 \
     || { echo "FATAL: 'make install' failed"; zfs_giveup "zfs_make_install_failed"; }
 
 cd /; rm -rf "${WORK}"
+fi
 
 # Drop build-only cruft `make install` leaves behind: static libs (.a) and
 # libtool archives (.la) for the zfs libs -- not needed at runtime on the image.
