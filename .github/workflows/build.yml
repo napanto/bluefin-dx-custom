@@ -268,8 +268,15 @@ jobs:
           echo "candidates=${cands}" >> "$GITHUB_OUTPUT"
           echo "Ordered candidates: ${cands}"
 
-      # Free up disk on the runner -- bootc base images are large.
+      # An image build peaks at about 45 GB. The runners of public repositories start
+      # with 85 GB free, so the cleanup (2-5 minutes) is only for smaller ones.
+      - name: Check the free disk space
+        id: disk
+        run: |
+          free="$(df --output=avail -BG / | tail -1 | tr -dc 0-9)"
+          echo "free: ${free} GB"; echo "free=${free}" >> "$GITHUB_OUTPUT"
       - name: Maximize build space
+        if: ${{ fromJSON(steps.disk.outputs.free) < 60 }}
         uses: ublue-os/remove-unwanted-software@v9
 
       - name: Lowercase image ref
