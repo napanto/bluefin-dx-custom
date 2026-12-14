@@ -45,6 +45,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      packages: write # only to check that the images can be published
     outputs:
       matrix: ${{ steps.m.outputs.matrix }}
     steps:
@@ -85,6 +86,22 @@ jobs:
           m="$(python3 .github/scripts/plan-variants.py)"
           echo "matrix=${m}" >> "$GITHUB_OUTPUT"
           jq . <<<"${m}"
+      # The package must list this repository under "Manage Actions access" with role
+      # Write. Find out now, not at the push after the whole build. Starting an
+      # upload and leaving it unfinished stores nothing.
+      - name: Check that we may publish
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          p="${{ github.repository_owner }}/bluefin-dx-custom"
+          t="$(curl -fsS -u "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" \
+                 "https://ghcr.io/token?service=ghcr.io&scope=repository:${p}:pull,push" | jq -r .token)"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer ${t}" \
+                    "https://ghcr.io/v2/${p}/blobs/uploads/")"
+          [ "${code}" = 202 ] || {
+            echo "FATAL: GHCR answered ${code}. Give this repository the Write role at"
+            echo "https://github.com/users/${{ github.repository_owner }}/packages/container/bluefin-dx-custom/settings"
+            exit 1; }
 
   build:
     name: ${{ matrix.tag }}

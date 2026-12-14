@@ -86,7 +86,7 @@ RUN if [ -L /opt ]; then rm -f /opt && mkdir -p /opt; fi
 # ### /var (build-time): the base ships it EMPTY, as a bootc image should. But
 # /root is a link to /var/roothome and dracut works in /var/tmp, so without these
 # two directories cargo, git and dracut fail during the build. On a host,
-# systemd-tmpfiles creates them; the finalize step removes them again.
+# systemd-tmpfiles creates them; the finalize step empties them again.
 RUN install -d -m0700 /var/roothome && install -d -m1777 /var/tmp
 
 # Bring in the centralized build scripts and the udev rules used by all variants.
@@ -317,7 +317,9 @@ RUN : > /etc/machine-id
 
 # /var belongs to the host: bootc copies the image's /var only on a first install
 # and never updates it, so nothing there can be relied on (bootc lint warns too).
-RUN rm -rf /var/roothome /var/tmp
+# /var/tmp itself stays: systemd-oomd starts before systemd-tmpfiles on a first boot
+# and fails without it.
+RUN rm -rf /var/roothome && find /var/tmp -mindepth 1 -delete
 
 RUN bootc container lint
 
