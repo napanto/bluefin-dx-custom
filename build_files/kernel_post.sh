@@ -9,15 +9,18 @@
 # Fedora-built perf links the Fedora libLLVM symbol set (targets el<N>'s LLVM
 # omits, e.g. XCore). (`stock` does NOT: it enforces the CentOS el<N> kernel
 # with the matching el perf, whatever kernel the base tag shipped.)
-# The Fedora llvm-libs swap MUST be the LAST package operation, because
-# common.sh installs bcc, which drags in the el<N> clang-libs + llvm-libs.
-# Swapping llvm-libs to the Fedora build last (erasing the now-unsatisfiable el<N>
-# clang-libs) leaves: Fedora llvm-libs, no clang-libs, perf runnable, bcc still
-# imports.
 #
-# The Fedora release is detected dynamically (latest stable) -- the perf and the
-# llvm-libs must come from the SAME Fedora release, so kernel_post pulls the
-# llvm-libs from fc<latest>, matching the kernel kernel.sh installed.
+# perf gets its OWN copy of the Fedora libLLVM, in a private directory that only
+# perf's RUNPATH points at. The system llvm-libs is never touched. Until 2026-12
+# this script swapped the system llvm-libs for the Fedora build with
+# --allowerasing. That was safe only while both had the same soname: with el10 on
+# LLVM 23 and Fedora 44 on 22, dnf "solves" the swap by DOWNGRADING Mesa from
+# 26.3.1 to 26.1.1 (checked 2026-12-14), because Mesa 26.3 needs libLLVM.so.23.1;
+# once el10 prunes the older Mesa build, it would erase the GPU drivers instead.
+# The private copy also lets bcc keep the el<N> clang-libs it was built for.
+#
+# The Fedora release is derived from perf's own release tag: perf and its libLLVM
+# must come from the SAME Fedora, the one kernel.sh picked with usable_fedora().
 #
 # libLLVM is not the only gap: the Fedora perf is force-installed with --nodeps,
 # so its shared-library closure is never checked at install time and it grows new
@@ -26,7 +29,7 @@
 # fallback) instead of hardcoding one library at a time.
 #
 # stock/rt-el10 use the el<N> perf, which links the el<N> llvm already present
-# -- no swap, just a perf-runs sanity check.
+# -- nothing to add, just a perf-runs sanity check.
 
 set -euxo pipefail
 
@@ -42,42 +45,51 @@ case "${FLAVOR}" in
     hwe|vanilla|vanilla-rt)
         # perf NEVRA (the kernel version line, for the perf --version grep).
         PERF_V="$(rpm -q --qf '%{VERSION}' perf)"
-        # The llvm-libs must come from the SAME Fedora release the installed perf
-        # was built for -- derive it from perf's own release tag rather than
-        # latest_fedora() (they normally coincide for hwe/vanilla*, but perf's
-        # own tag is authoritative if a swap ever lands on an older release).
+        # libLLVM must come from the SAME Fedora release the installed perf was
+        # built for -- derive it from perf's own release tag, which is
+        # authoritative whatever release kernel.sh ended up using.
         FREL="$(rpm -q --qf '%{RELEASE}' perf | grep -oE 'fc[0-9]+' | grep -oE '[0-9]+' || true)"
-        if [ -z "${FREL}" ]; then
-            FREL="$(latest_fedora)" || { echo "FATAL: cannot derive perf's Fedora release"; exit 1; }
-        fi
-        echo "--- ${FLAVOR}: swapping llvm-libs to fc${FREL} (perf needs the Fedora LLVM symbol set) ---"
+        [ -n "${FREL}" ] || { echo "FATAL: cannot derive perf's Fedora release"; exit 1; }
+        PERF_LIBDIR=/usr/lib64/perf-fedora
+        SYS_LLVM="$(rpm -q llvm-libs)"
+        echo "--- ${FLAVOR}: private fc${FREL} libLLVM for perf in ${PERF_LIBDIR} (system keeps ${SYS_LLVM}) ---"
 
-        # Download the fc<latest> llvm-libs/llvm-filesystem from a DISABLED repo.
         write_fedora_repo flvmfix "${FREL}"
         WORK="$(mktemp -d)"; cd "${WORK}"
-        dnf download -y --nogpgcheck --arch="${ARCH},noarch" \
-            --disablerepo='*' --enablerepo='flvmfix*' \
-            llvm-libs llvm-filesystem \
+        dnf download -y --nogpgcheck --arch="${ARCH}" \
+            --disablerepo='*' --enablerepo='flvmfix*' llvm-libs \
             || { echo "FATAL: cannot download fc${FREL} llvm-libs"; exit 1; }
+        # patchelf is only a build tool: unpack it here, do not install it.
+        dnf download -y --arch="${ARCH}" patchelf \
+            || { echo "FATAL: cannot download patchelf"; exit 1; }
+        mkdir root
+        for r in ./llvm-libs-*.fc${FREL}.${ARCH}.rpm ./patchelf-*.rpm; do
+            rpm2cpio "${r}" | (cd root && cpio -idm --quiet) \
+                || { echo "FATAL: cannot unpack ${r}"; exit 1; }
+        done
+        PATCHELF="${WORK}/root/usr/bin/patchelf"
 
-        # Swap to the Fedora llvm-libs. --allowerasing drops the el<N> clang-libs
-        # that required the el<N> llvm-libs.
-        dnf -y install --setopt=install_weak_deps=False --allowerasing \
-            ./llvm-libs-*.fc${FREL}.${ARCH}.rpm \
-            ./llvm-filesystem-*.fc${FREL}.*.rpm \
-            || { echo "FATAL: fc${FREL} llvm-libs swap failed"; exit 1; }
-
-        # Assert the Fedora llvm-libs is in place.
-        L="$(rpm -q --qf '%{VERSION}-%{RELEASE}' llvm-libs)"
-        case "${L}" in
-            *.fc${FREL}) : ;;
-            *) echo "FATAL: llvm-libs is ${L}, expected an fc${FREL} build after swap"; exit 1 ;;
-        esac
+        # Everything in the perf packages that links libLLVM gets the RUNPATH.
+        mapfile -t PERF_ELFS < <(
+            { echo /usr/bin/perf; rpm -ql python3-perf 2>/dev/null | grep -E '\.so$' || true; } \
+            | while read -r f; do
+                  "${PATCHELF}" --print-needed "${f}" | grep -q '^libLLVM' && echo "${f}" || true
+              done)
+        [ "${#PERF_ELFS[@]}" -gt 0 ] || echo "perf does not link libLLVM any more; nothing to add"
+        for f in "${PERF_ELFS[@]}"; do
+            so="$("${PATCHELF}" --print-needed "${f}" | grep '^libLLVM')"
+            src="$(find root -name "${so}" -type f | head -1)"
+            [ -n "${src}" ] || { echo "FATAL: fc${FREL} llvm-libs does not ship ${so}, needed by ${f}"; exit 1; }
+            install -D -m0755 "${src}" "${PERF_LIBDIR}/${so}"
+            "${PATCHELF}" --set-rpath "${PERF_LIBDIR}" "${f}"
+            ldd "${f}" | grep -F "${PERF_LIBDIR}/${so}" \
+                || { echo "FATAL: ${f} does not pick up ${PERF_LIBDIR}/${so}"; exit 1; }
+        done
 
         # The Fedora perf is installed with `rpm -Uvh --nodeps --force` (kernel.sh
         # has to: its NEVRA deps are unsatisfiable on el<N>), so NOTHING checks its
         # shared-library closure at install time -- a missing .so only shows up when
-        # perf is executed. The llvm swap above covers libLLVM, but perf keeps
+        # perf is executed. The private copy above covers libLLVM, but perf keeps
         # growing OTHER deps as the kernel line moves: 7.2.0-359.vanilla.fc44 added
         # libbabeltrace2-ctf-writer.so.0 (CTF trace output), which el<N> packages
         # NOWHERE -- not baseos, appstream, crb or EPEL -- and the build died at the
@@ -131,12 +143,18 @@ case "${FLAVOR}" in
         resolve_perf_libs
 
         # The whole point: perf must now actually RUN and report the kernel line.
-        perf --version | grep -q "${PERF_V}" \
-            || { echo "FATAL: 'perf --version' does not report ${PERF_V} after llvm swap"; exit 1; }
+        # LD_BIND_NOW resolves every symbol up front, so a libLLVM that lacks a
+        # target perf references fails here and not on the user's first `perf report`.
+        LD_BIND_NOW=1 perf --version | grep -q "${PERF_V}" \
+            || { echo "FATAL: 'perf --version' does not report ${PERF_V}"; exit 1; }
+
+        # And nothing of the above may have moved the system LLVM.
+        [ "$(rpm -q llvm-libs)" = "${SYS_LLVM}" ] \
+            || { echo "FATAL: system llvm-libs changed from ${SYS_LLVM} to $(rpm -q llvm-libs)"; exit 1; }
 
         rm -f /etc/yum.repos.d/_flvmfix.repo
         cd /; rm -rf "${WORK}"
-        echo "${FLAVOR} post OK: llvm-libs=${L}, perf runs and reports ${PERF_V}"
+        echo "${FLAVOR} post OK: system ${SYS_LLVM}, perf ${PERF_V} runs on its fc${FREL} libLLVM"
         ;;
     stock|rt-el10)
         echo "--- ${FLAVOR}: no post-common kernel fix-up needed (el perf+llvm match) ---"

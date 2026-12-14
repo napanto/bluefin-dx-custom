@@ -12,7 +12,7 @@
 #                            (sshd has X11Forwarding on but no xauth to honour it).
 #   * ### REALTIME TOOLS  -- realtime-setup, tuna, tuned-profiles-realtime in
 #                            EVERY tag (realtime-setup comes from the CentOS RT repo).
-#   * ### EXTRA TOOLS     -- nicstat/tiptop pulled from Fedora 43 (not in el10/EPEL10).
+#   * ### EXTRA TOOLS     -- nicstat/tiptop/schedtool from Fedora (not in el10/EPEL10).
 #   * ### UDEV: CIE       -- the ACR122U rule is COPY'd by the Containerfile; this
 #                            script just notes it (no action needed here).
 #
@@ -91,6 +91,13 @@ done < <(grep -rhoE 'GROUP[+:]?="[^"]+"' /usr/lib/udev/rules.d/ 2>/dev/null \
 [ -z "${missing}" ] \
     || { echo "FATAL: udev rules reference groups nothing creates:${missing}"; exit 1; }
 echo "udev GROUP= targets all resolvable"
+
+# --- Mesa: the newest el<N> build ------------------------------------------
+# The base can lag its own repos (2026-12-14: it ships Mesa 26.1.1 while appstream
+# has 26.3.1). Same distro, same repos, so this is the update the base will get
+# anyway. First, so that the bcc/clang installed below match Mesa's LLVM.
+dnf -y upgrade --setopt=install_weak_deps=False 'mesa-*'
+echo "MESA $(rpm -q mesa-dri-drivers mesa-vulkan-drivers llvm-libs | tr '\n' ' ')"
 
 # --- Regular packages ------------------------------------------------------
 # fuse (2.x) ships the setuid /usr/bin/fusermount. The base carries only fuse3
@@ -297,18 +304,35 @@ RTEOF
 # schedtool (1.3.0, glibc-only CLI) is a normal Fedora package with no el<N>/EPEL
 # build; it lands at /usr/bin (correct -- do NOT relocate). It is ALSO the runtime
 # dependency of schedtoold (schedtoold.sh), which shells out to `schedtool`.
+#
+# Each tool is tried on its own, newest Fedora first and then the one before:
+# a new Fedora can link a tool against a library el<N> does not have (fc45 tiptop
+# wants libxml2.so.16, el10 has .so.2), and that must neither fail the image nor
+# hold back the tools that do install.
 FREL="$(latest_fedora)" || { echo "FATAL: cannot detect latest stable Fedora release"; exit 1; }
-echo "--- extra tools from Fedora ${FREL} ---"
-write_fedora_repo fxextra "${FREL}"
-EXTRA_WORK="$(mktemp -d)"; cd "${EXTRA_WORK}"
-dnf download -y --nogpgcheck --arch="${ARCH},noarch" \
-    --disablerepo='*' --enablerepo='fxextra*' nicstat tiptop schedtool \
-    || { echo "FATAL: cannot download nicstat/tiptop/schedtool from Fedora ${FREL}"; exit 1; }
-dnf -y install --setopt=install_weak_deps=False ./nicstat-*.rpm ./tiptop-*.rpm ./schedtool-*.rpm
+install_fedora_tool() {
+    local tool="$1" rel work
+    for rel in "${FREL}" "$((FREL - 1))"; do
+        write_fedora_repo fxextra "${rel}"
+        work="$(mktemp -d)"
+        if dnf download -y --nogpgcheck --arch="${ARCH},noarch" --destdir "${work}" \
+               --disablerepo='*' --enablerepo='fxextra*' "${tool}" \
+           && dnf -y install --setopt=install_weak_deps=False "${work}/${tool}"-*.rpm; then
+            echo "EXTRA_TOOL ${tool}: $(rpm -q "${tool}") (from Fedora ${rel})"
+            rm -rf "${work}"; return 0
+        fi
+        echo "WARN: ${tool} from Fedora ${rel} does not install on this base"
+        rm -rf "${work}"
+    done
+    echo "FATAL: ${tool} installs from neither Fedora ${FREL} nor $((FREL - 1))"
+    return 1
+}
+for tool in nicstat tiptop schedtool; do
+    install_fedora_tool "${tool}" || exit 1
+done
 command -v nicstat >/dev/null && command -v tiptop >/dev/null && command -v schedtool >/dev/null \
     || { echo "FATAL: nicstat/tiptop/schedtool not on PATH after install"; exit 1; }
 rm -f /etc/yum.repos.d/_fxextra.repo
-cd /; rm -rf "${EXTRA_WORK}"
 
 # ===========================================================================
 # ### NTSYNC AUTOLOAD (ALL variants): /dev/ntsync for Wine/Proton

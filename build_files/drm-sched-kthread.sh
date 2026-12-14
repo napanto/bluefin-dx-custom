@@ -137,8 +137,15 @@ SRC="${WORK}/linux-${TARV}"
 # --- fetch + extract only the driver dirs the patches touch ------------------
 cd "${WORK}"
 echo "--- fetching ${URL} ---"
-curl -fL --retry 3 --retry-delay 2 -o "${TARBALL}" "${URL}" \
-    || { echo "FATAL: cannot download ${URL}"; exit 1; }
+# The COPR builds from the git tag, hours before kernel.org publishes the tarball
+# (seen 2026-12-14 with 7.3.9). Fall back to the same tag from the stable git tree.
+if ! curl -fL --retry 3 --retry-delay 2 -o "${TARBALL}" "${URL}"; then
+    TARBALL="linux-${TARV}.tar.gz"
+    URL="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/snapshot/${TARBALL}"
+    echo "--- tarball not published yet, fetching the git tag: ${URL} ---"
+    curl -fL --retry 3 --retry-delay 2 -o "${TARBALL}" "${URL}" \
+        || { echo "FATAL: cannot download ${URL}"; exit 1; }
+fi
 tar -xf "${TARBALL}" \
     "linux-${TARV}/drivers/gpu/drm/scheduler" \
     "linux-${TARV}/drivers/gpu/drm/amd" \

@@ -122,6 +122,55 @@ koji_latest_fedora_kernel_vr() {
     return 1
 }
 
+# True (0) iff Fedora $1's userspace can run on this base's glibc.
+#
+# The swapped kernels bring a Fedora-built perf, which needs libLLVM and
+# libpython from the SAME Fedora release. A library built against a newer glibc
+# than the base's cannot be loaded, and glibc is the one thing we never swap. So
+# compare the GLIBC_x.y symbol versions fc<$1> llvm-libs requires with the ones
+# the installed glibc provides. First hit 2026-11-03: Fedora 45 (glibc 2.44) went
+# GA while el10 is on 2.39, and every Fedora-kernel variant went red.
+# Returns 1 = does not fit, 2 = could not be determined (network/repo problem).
+fedora_glibc_fits() {
+    local rel="$1" need missing
+    write_fedora_repo fxglibc "${rel}" || return 2
+    need="$(dnf -q repoquery --disablerepo='*' --enablerepo='fxglibc*' \
+                --latest-limit=1 --requires llvm-libs 2>/dev/null \
+            | grep -oE '^lib(c|m)\.so\.6\(GLIBC_[0-9.]+\)\(64bit\)' | sort -u)"
+    rm -f /etc/yum.repos.d/_fxglibc.repo
+    [ -n "${need}" ] || return 2
+    missing="$(comm -23 <(printf '%s\n' "${need}" | sort -u) \
+                        <(rpm -q --provides glibc | sed 's/[[:space:]]*$//' | sort -u))"
+    [ -z "${missing}" ] && return 0
+    echo "Fedora ${rel}: base glibc $(rpm -q --qf '%{VERSION}' glibc) lacks: $(printf '%s' "${missing}" | tr '\n' ' ')" >&2
+    return 1
+}
+
+# Print the newest stable Fedora release whose userspace this base can run. Use
+# this (not latest_fedora) to choose where a Fedora KERNEL comes from: perf has to
+# match the kernel and has to run. Nothing is lost on the kernel side, because
+# Fedora and the vanilla COPR ship the same kernel version for every supported
+# release (7.3.9-300.vanilla.fc44 and 7.3.9-400.vanilla.fc45 are the same 7.3.9).
+# Steps down at most 2 releases (older ones are EOL) and FATALs beyond that.
+_USABLE_FEDORA=""
+usable_fedora() {
+    if [ -n "${_USABLE_FEDORA}" ]; then printf '%s' "${_USABLE_FEDORA}"; return 0; fi
+    local latest rel rc
+    latest="$(latest_fedora)" || return 1
+    for rel in "${latest}" "$((latest - 1))" "$((latest - 2))"; do
+        rc=0; fedora_glibc_fits "${rel}" || rc=$?
+        case "${rc}" in
+            0) echo "usable Fedora: ${rel} (latest stable is ${latest})" >&2
+               _USABLE_FEDORA="${rel}"; printf '%s' "${rel}"; return 0 ;;
+            1) ;;
+            *) echo "FATAL: cannot read fc${rel} llvm-libs requirements (repo unreachable or release gone)" >&2
+               return 1 ;;
+        esac
+    done
+    echo "FATAL: the userspace of Fedora ${latest}..$((latest - 2)) needs a newer glibc than this base has" >&2
+    return 1
+}
+
 # Print the installed kernel NEVR as VERSION-RELEASE (e.g. 6.19.14-101.fc43).
 # Derived from kernel-core so it always tracks the *actually installed* kernel,
 # whichever flavor (stock / hwe / rt / vanilla) put it there.

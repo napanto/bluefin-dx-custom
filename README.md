@@ -212,9 +212,12 @@ The additions are kernel-independent and applied to **all five** variants:
   RT kernels). `tuna` is in el10 baseos; `realtime-setup` +
   `tuned-profiles-realtime` come from the CentOS Stream 10 RT repo (enabled only
   for that install — it does not drag in the RT kernel).
-- **Extra tools** (`common.sh` → `### EXTRA TOOLS`): `nicstat` and `tiptop`,
-  pulled from the **latest stable Fedora** (not in el10/EPEL10), with deps
-  satisfied by the el10 base.
+- **Extra tools** (`common.sh` → `### EXTRA TOOLS`): `nicstat`, `tiptop` and
+  `schedtool`, pulled from the **latest stable Fedora** (not in el10/EPEL10), with
+  deps satisfied by the el10 base. Each tool falls back on its own to the previous
+  Fedora when the newest build needs a library el10 lacks (since Fedora 45,
+  `tiptop` does: it wants `libxml2.so.16`); the log line `EXTRA_TOOL …` says which
+  build was used.
 - **ntsync autoload** (`common.sh` → `### NTSYNC AUTOLOAD`): Fedora's noarch
   `ntsync-autoload` package, which ships `/usr/lib/modules-load.d/ntsync.conf`
   (one line: `ntsync`) so the in-kernel **ntsync** driver autoloads and
@@ -397,11 +400,12 @@ Containerfile              # ARG BASE_IMAGE + KERNEL_FLAVOR + ZFS_REQUIRE; FROM 
                            #   + a waypipe-build stage whose only output is /usr/bin/waypipe
 build_files/
   lib.sh                   # shared helpers: derive el version + latest Fedora,
-                           #   Koji fetch, fcN repo, COPR, versionlock, OpenZFS ref pick
+                           #   newest Fedora this glibc can run, Koji fetch, fcN repo,
+                           #   COPR, versionlock, OpenZFS ref pick
   kernel.sh                # dispatch on $KERNEL_FLAVOR: stock|hwe|rt-el10|vanilla|vanilla-rt
   common.sh                # shared additions: PACKAGES + EXTRA TOOLS + ntsync + CIE assert
   dx.sh                    # replicate the discontinued upstream -dx overlay
-  kernel_post.sh           # post-common per-flavor fix-up (Fedora llvm-libs swap for perf)
+  kernel_post.sh           # post-common per-flavor fix-up (private Fedora libLLVM for perf)
   zfs.sh                   # rebuild OpenZFS (kmod + userspace) against the final kernel
   hid-tmff2.sh             # build the FFB kmod against the now-final kernel
   hplip-plugin.sh          # HP's proprietary scan plug-in for hpaio (M181fw), checksum-verified
@@ -423,7 +427,7 @@ files/strongswan/          # charon-nm settings that switch the patched behaviou
 **Build order matters.** The Containerfile runs `kernel.sh` **first** (it sets
 the final kernel + matching `-devel` + aligns the kernel-coupled userspace),
 **then** `common.sh` (the kernel-independent additions incl. ntsync), **then**
-`kernel_post.sh` (the Fedora `llvm-libs` swap that makes `perf` run), **then**
+`kernel_post.sh` (the private Fedora `libLLVM` that makes `perf` run), **then**
 `zfs.sh` (builds OpenZFS against `/usr/src/kernels/<final kver>`), **then**
 `hid-tmff2.sh` (builds the FFB kmod against the same), then `bootc container
 lint`.
@@ -439,13 +443,31 @@ lint`.
   in `fedoraproject.org/releases.json` (GA-only, never preempts Beta), falling
   back to the highest numeric dir under `.../releases/`, then **cross-checked**
   against Koji (a release is only used once it has an `fc<N>` kernel build). Used
-  for the hwe kernel swap, the vanilla COPR chroot, the Fedora `llvm-libs`, and
-  the `nicstat`/`tiptop`/`ntsync-autoload` pulls. Keeps working at Fedora 45/46/….
+  for the `nicstat`/`tiptop`/`schedtool`/`ntsync-autoload` pulls.
+- **Newest usable Fedora** — `usable_fedora()` in `lib.sh`: starts from
+  `latest_fedora()` and steps down (at most two releases) until that Fedora's
+  userspace fits the **base's glibc**, by comparing the `GLIBC_x.y` symbols its
+  `llvm-libs` needs with the ones the base provides. Used for the hwe kernel and
+  the vanilla COPR chroot, because the kernel brings its own Fedora `perf`. Since
+  Fedora 45 (glibc 2.44; el10 has 2.39) this picks **Fedora 44**. The kernel is not
+  older for it: Fedora and the COPR ship the same version for every supported
+  release. **Expires** when the last fitting Fedora goes EOL (F44: spring 2027): if
+  the base still has glibc 2.39 by then the build `FATAL`s, and `perf` will have to
+  be built from source.
 - **OpenZFS release** — `openzfs_ref_for_kernel()` reads each release's `META`
   `Linux-Maximum` and picks the latest stable that supports the kernel, else
   `master`, else fails the variant's ZFS cleanly.
 - All resolvers **`FATAL` loudly** when a version can't be resolved, rather than
   silently mis-building.
+
+### Build a single variant in CI
+
+A push to `main` and the daily schedule build all five variants. To build and
+publish one (about an hour instead of five runner-hours):
+
+```bash
+gh workflow run build.yml -f variant=lts-vanilla-rt
+```
 
 ### Build a variant locally
 
@@ -475,8 +497,9 @@ kernel-coupled userspace (`perf`, `python3-perf`, `kernel-tools`,
 `kernel-tools-libs`, `libperf` — all built from the **kernel** SRPM, so their
 exact NEVRA must equal the kernel's) to that same kernel. In `build_files/kernel.sh`:
 
-1. Detects the **latest stable Fedora** release (`latest_fedora()`), then resolves
-   the highest `kernel` build tagged `fc<latest>` on **Fedora Koji**
+1. Detects the **newest Fedora release whose userspace runs on the base's glibc**
+   (`usable_fedora()`, called `fc<latest>` below), then resolves the highest
+   `kernel` build tagged for it on **Fedora Koji**
    (`koji_latest_fedora_kernel_vr` — e.g. `7.0.12-201.fc44`). Never hardcoded.
 2. Downloads the full **`fc<latest>` kernel set** (`kernel`, `-core`, `-modules`,
    `-modules-core`, `-modules-extra`, `-devel`, `-devel-matched`) **and** the five
@@ -486,9 +509,11 @@ exact NEVRA must equal the kernel's) to that same kernel. In `build_files/kernel
    `kernel-headers` (their only unmet el10 "dep" is the cosmetic
    `filesystem(unmerged-sbin-symlinks)`; el10 is merged-usr). **versionlocks** the
    kernel so nothing drifts it within the build.
-4. The matching **`fc<latest>` `llvm-libs` + `llvm-filesystem`** swap is deferred
-   to `kernel_post.sh` (after `common.sh` installs bcc/el10-llvm), because the
-   Fedora `perf` links the Fedora `libLLVM` symbol set el10's LLVM omits.
+4. `kernel_post.sh` then gives `perf` a **private copy of the `fc<latest>`
+   `libLLVM`** in `/usr/lib64/perf-fedora` (RUNPATH), because the Fedora `perf`
+   links an LLVM symbol set el10's LLVM omits. The system `llvm-libs` stays el10:
+   swapping it, as this image did until 2026-12, made dnf downgrade Mesa once the
+   two LLVM versions diverged.
 5. **Verifies** every userspace NEVRA matches the kernel and that `perf --version`
    reports it — **failing the build loudly** otherwise.
 6. Drops the base's now-mismatched `kmod-zfs`, **regenerates the initramfs** with

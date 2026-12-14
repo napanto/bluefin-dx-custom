@@ -262,9 +262,9 @@ COPY files/strongswan/charon-nm-fortigate.conf   /etc/strongswan/strongswan.d/ch
 
 # ============================================================================
 # STEP 3: KERNEL POST -- per-flavor fix-ups that must run AFTER common.sh.
-# (hwe/vanilla*: swap llvm-libs to fc<latest> LAST -- after bcc dragged in el<N>
-#  llvm -- so the Fedora perf links its LLVM symbol set and actually runs. No-op
-#  for stock/rt-el10, which use the el<N> perf + el<N> llvm.)
+# (hwe/vanilla*: give the Fedora perf its own private Fedora libLLVM so it actually
+#  runs; the system llvm-libs, and with it Mesa and bcc, stays el<N>. No-op for
+#  stock/rt-el10, which use the el<N> perf + el<N> llvm.)
 # ============================================================================
 RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/kernel_post.sh

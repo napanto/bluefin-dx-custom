@@ -242,7 +242,9 @@ flavor_stock() {
 # ===========================================================================
 flavor_hwe() {
     local FREL OLD_KVER NEW_V NEW_R NEW_KVER WORK KOJI got v f KH_RPM KH_V NEW_FULL
-    FREL="$(latest_fedora)" || { echo "FATAL: cannot detect latest stable Fedora release"; exit 1; }
+    # usable_fedora, not latest_fedora: the kernel must come from a release whose
+    # perf userspace runs on the base's glibc (see lib.sh).
+    FREL="$(usable_fedora)" || { echo "FATAL: cannot detect a usable Fedora release"; exit 1; }
     echo "--- flavor hwe: swap inherited HWE kernel -> latest Fedora (fc${FREL}) ---"
 
     OLD_KVER="$(rpm -q --qf '%{VERSION}-%{RELEASE}' kernel-core 2>/dev/null || true)"
@@ -474,7 +476,9 @@ flavor_vanilla_common() {
     # rewrite $releasever in the baseurl (el<N>'s $releasever is "N" ->
     # fedora-N-... which 404s) to the detected Fedora release.
     local FREL CHROOT VREPO
-    FREL="$(latest_fedora)" || { echo "FATAL: cannot detect latest stable Fedora release"; exit 1; }
+    # usable_fedora, not latest_fedora: see the note in flavor_hwe / lib.sh. The
+    # COPR builds the same kernel version for every supported Fedora release.
+    FREL="$(usable_fedora)" || { echo "FATAL: cannot detect a usable Fedora release"; exit 1; }
     CHROOT="fedora-${FREL}-${ARCH}"
     # The COPR may lag the freshest Fedora GA by a day; if the chroot enable can't
     # find packages later, the repoquery below FATALs -- but try latest first, then
