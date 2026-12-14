@@ -510,6 +510,9 @@ jobs:
             mp=$(sed -nE "s/^CONFIG_MODPROBE_PATH=\"([^\"]+)\"\$/\1/p" "/usr/lib/modules/${KVER}/config")
             [ -n "$mp" ] && [ -x "$mp" ] || { echo "kernel modprobe path [$mp] missing"; exit 1; }
             [ ! -s /etc/machine-id ] || { echo "/etc/machine-id is not empty"; exit 1; }
+            # No step may lose files of the kernel packages (zfs.sh once did).
+            lost=$(rpm -V $(rpm -qa "kernel*-core" "kernel*-modules*") 2>/dev/null | grep "^missing" || true)
+            [ -z "$lost" ] || { echo "kernel files missing from the image:"; echo "$lost"; exit 1; }
             # Exactly one kernel: bootc would not know which one to boot.
             [ "$(ls -d /usr/lib/modules/*/vmlinuz | wc -l)" = 1 ] \
               || { echo "more than one kernel:"; ls -d /usr/lib/modules/*/vmlinuz; exit 1; }

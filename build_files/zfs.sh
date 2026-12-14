@@ -105,6 +105,7 @@ dnf -y install --setopt=install_weak_deps=False \
     gcc make autoconf automake libtool rpm-build kernel-rpm-macros \
     libtirpc-devel libblkid-devel libuuid-devel systemd-devel openssl-devel \
     libaio-devel libattr-devel libffi-devel libunwind-devel \
+    pam-devel libcurl-devel \
     python3 python3-devel ncompress git-core dwarves \
     || { echo "FATAL: cannot install OpenZFS build deps"; zfs_giveup "build_deps_unavailable"; }
 # zlib dev: prefer zlib-ng-compat-devel (el10/F), fall back to zlib-devel.
@@ -172,7 +173,11 @@ fi
 # Install userspace + the kernel module. `make install` installs both: the
 # userspace under --prefix, and the kmod under $(prefix)/lib/modules/${KVER}/extra
 # (i.e. /usr/lib/modules/${KVER}/extra/, since prefix=/usr).
-make install DESTDIR=/ \
+# DONT_DELETE_MODULES_FILES: with DESTDIR set, OpenZFS assumes it is filling a
+# package root and deletes every modules.* file of the kernel. depmod (below) brings
+# most of them back, but not modules.builtin, modules.order and the like, and then
+# modprobe calls every built-in module "not found" (images of 2026-10..11 had this).
+make install DESTDIR=/ DONT_DELETE_MODULES_FILES=1 \
     || { echo "FATAL: 'make install' failed"; zfs_giveup "zfs_make_install_failed"; }
 
 cd /; rm -rf "${WORK}"
