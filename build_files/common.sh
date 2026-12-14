@@ -160,6 +160,17 @@ dnf -y install --setopt=install_weak_deps=False \
     util-linux \
     wireshark
 
+# dumpcap may be run by its group only, and the package gives it to `wireshark`,
+# whose id is allocated at build time. On an installed host /etc/group is the host's
+# own, so the same number names some other group there, and a different one after a
+# base change: capturing worked or not by accident. wheel is 10 everywhere. (chgrp
+# drops the file capabilities, so set them again.)
+chgrp wheel /usr/bin/dumpcap
+chmod 0750 /usr/bin/dumpcap
+setcap cap_net_raw,cap_net_admin=ep /usr/bin/dumpcap
+[ "$(stat -c %g /usr/bin/dumpcap)" = 10 ] && getcap /usr/bin/dumpcap | grep cap_net_raw \
+    || { echo "FATAL: dumpcap is not set up for group wheel"; exit 1; }
+
 # fuse2 is the whole point of the AppImage fix -- fail loudly if a future base
 # starts obsoleting it in favor of fuse3 instead of silently shipping without.
 [ -u /usr/bin/fusermount ] \

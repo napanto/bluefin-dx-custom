@@ -8,12 +8,11 @@
 # Wayland apps) is applied to every variant via build_files/. The ONLY thing
 # that differs per variant is the kernel handling, passed in as build args:
 #
-#   BASE_IMAGE      the Bluefin LTS base to build on: ghcr.io/ublue-os/bluefin:lts,
+#   BASE_IMAGE      the Bluefin LTS base to build on: ghcr.io/ublue-os/bluefin-dx:lts,
 #                   CentOS Stream 10 with the CentOS kernel and GNOME 50. From
 #                   2026-07 to 2026-12 this was projectbluefin/bluefin-lts; that
 #                   repo was archived on 2026-10-24 (LTS stays in ublue-os) and its
-#                   last image is of 2026-10-11. The base carries no developer
-#                   tools; build_files/dx.sh adds them.
+#                   last image is of 2026-10-11.
 #                   NOTE: the workflow resolves the tag to an amd64 digest at build
 #                   time (see build.yml "Resolve base").
 #   KERNEL_FLAVOR   how build_files/kernel.sh treats the kernel + the
@@ -33,12 +32,12 @@
 #
 # Build, e.g.:
 #   podman build \
-#     --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin:lts \
+#     --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts \
 #     --build-arg KERNEL_FLAVOR=stock \
 #     --build-arg ZFS_REQUIRE=1 \
 #     -t ghcr.io/napanto/bluefin-dx-custom:lts .
 
-ARG BASE_IMAGE=ghcr.io/ublue-os/bluefin:lts
+ARG BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts
 
 # ============================================================================
 # ### STAGE: waypipe-build -- compile waypipe, ship only the binary
@@ -122,15 +121,9 @@ RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/common.sh
 
 # ============================================================================
-# STEP 2a: DX OVERLAY -- replicate the discontinued upstream -dx layer (VS Code,
-# docker-ce, libvirt/KVM + ublue workarounds, cockpit, podman/docker sockets).
-# The base is the plain (non-dx) image; upstream's `ujust devmode` is
-# runtime-only (groups/brew/Lima) and does NOT bake these packages in. The two
-# dx system files (VS Code skel settings + the docker-group privileged-setup
-# hook) are COPY'd here, verbatim from upstream's dx overrides.
+# STEP 2a: DX -- the developer tools come with the -dx base; check them and add the
+# one package it lacks. See the script header.
 # ============================================================================
-COPY files/dx/Code-User-settings.json /etc/skel/.config/Code/User/settings.json
-COPY --chmod=0755 files/dx/20-dx.sh   /usr/share/ublue-os/privileged-setup.hooks.d/20-dx.sh
 RUN --mount=type=cache,target=/var/cache/dnf \
     /tmp/build_files/dx.sh
 

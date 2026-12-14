@@ -7,16 +7,15 @@ Containerfile builds **five** variants from a single, centralized set of
 the kernel-coupled userspace: `perf`, `kernel-tools`, …) is handled.
 
 > **The base (changed 2026-12-14).** All variants build on
-> `ghcr.io/ublue-os/bluefin:lts`: CentOS Stream 10, CentOS kernel, GNOME 50. From
-> 2026-07 they were built on `projectbluefin/bluefin-lts`, but that repo was
-> **archived on 2026-10-24** (the LTS stays in `ublue-os`) and its last image dates
-> from 2026-10-11, so it gets no more updates. Two things are done here rather than
-> taken from the base: the developer tools (`build_files/dx.sh`) and the kernel of
-> every variant, `:lts` included (`stock` **enforces** the CentOS one).
+> `ghcr.io/ublue-os/bluefin-dx:lts`: CentOS Stream 10, CentOS kernel, GNOME 50 and
+> the developer tools. From 2026-07 they were built on `projectbluefin/bluefin-lts`,
+> but that repo was **archived on 2026-10-24** (the LTS stays in `ublue-os`) and its
+> last image dates from 2026-10-11, so it gets no more updates. The kernel of every
+> variant is still set here, `:lts` included (`stock` **enforces** the CentOS one).
 
 ## The five variants
 
-All variants build on `ghcr.io/ublue-os/bluefin:lts`, pinned to its amd64 digest at
+All variants build on `ghcr.io/ublue-os/bluefin-dx:lts`, pinned to its amd64 digest at
 build time.
 
 | Tag | Kernel | Kernel-coupled userspace | ZFS |
@@ -172,16 +171,12 @@ sudo bootc rollback                                                   # previous
 
 The additions are kernel-independent and applied to **all five** variants:
 
-- **The dx developer overlay** (`build_files/dx.sh` + `files/dx/`): replicates
-  the discontinued upstream `-dx` layer, mirroring upstream's dx overrides
-  verbatim — **VS Code** (Microsoft repo), the **docker-ce** stack
-  (docker-ce/cli/model-plugin/containerd/buildx/compose), **libvirt/KVM**
-  (`libvirt libvirt-daemon-kvm libvirt-nss virt-install` +
-  `ublue-os-libvirt-workarounds` from the ublue-os/packages COPR, el10 chroot
-  `epel-10`), the **cockpit** dx set, `podman.socket`/`docker.socket` enabled,
-  the VS Code skel settings, and the `20-dx.sh` privileged-setup hook (creates
-  the `docker` group, adds wheel users to it). All third-party repos are left
-  **disabled** on the final image.
+- **The developer tools** come with the `-dx` base: VS Code, docker-ce, libvirt/KVM,
+  cockpit, the docker and podman sockets, the VS Code skel settings and the
+  `20-dx.sh` privileged-setup hook. `build_files/dx.sh` checks that they are there
+  and adds `docker-model-plugin`. Between 2026-07 and 2026-12 upstream published no
+  `-dx` LTS image and the script installed everything; that version is in the git
+  history in case the image disappears again.
 - **Packages** (`build_files/common.sh` → `### PACKAGES`):
   `pcsc-lite-acsccid` (from COPR `acshk/acsccid`, enabled only during install
   then disabled), `pam-u2f`, `linuxconsoletools`, a profiling/observability
@@ -390,7 +385,7 @@ build_files/
                            #   COPR, versionlock, OpenZFS ref pick
   kernel.sh                # dispatch on $KERNEL_FLAVOR: stock|hwe|rt-el10|vanilla|vanilla-rt
   common.sh                # shared additions: PACKAGES + EXTRA TOOLS + ntsync + CIE assert
-  dx.sh                    # replicate the discontinued upstream -dx overlay
+  dx.sh                    # check the base's developer tools, add docker-model-plugin
   kernel_post.sh           # post-common per-flavor fix-up (private Fedora libLLVM for perf)
   zfs.sh                   # rebuild OpenZFS (kmod + userspace) against the final kernel
   hid-tmff2.sh             # build the FFB kmod against the now-final kernel
@@ -403,7 +398,6 @@ build_files/
   strongswan.sh            # rebuild EPEL strongSwan + patches/strongswan-*.patch, install charon-nm
   patches/                 # grd-*.patch, strongswan-*.patch (each header says what it fixes)
 files/udev/                # udev rules COPY'd for all variants
-files/dx/                  # dx system files (VS Code skel settings, docker-group hook)
 files/nm/                  # NM VPN service file registering charon-nm (no NetworkManager-strongswan in EPEL)
 files/strongswan/          # charon-nm settings that switch the patched behaviour on
 .github/workflows/build.yml  # Resolve base (amd64 digest) + matrix over the 5
@@ -474,7 +468,7 @@ gh workflow run build.yml -f variant=lts-vanilla-rt
 
 ```bash
 podman build \
-  --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin:lts \
+  --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin-dx:lts \
   --build-arg KERNEL_FLAVOR=stock \
   --build-arg ZFS_REQUIRE=1 \
   -t ghcr.io/napanto/bluefin-dx-custom:lts .

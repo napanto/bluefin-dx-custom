@@ -87,7 +87,7 @@ drop_zfs() {
 # ===========================================================================
 # FLAVOR: stock -- the ORIGINAL CentOS el<N> kernel, enforced.
 #
-# The base (ublue-os/bluefin:lts) ships exactly that kernel, so normally there is
+# The base (ublue-os/bluefin-dx:lts) ships exactly that kernel, so normally there is
 # nothing to swap. The previous base shipped a Fedora kernel under the same kind of
 # tag, so stock still does not trust it:
 #   * base kernel already el<N>  -> keep untouched (original no-swap behavior;

@@ -51,9 +51,8 @@ jobs:
       prebuild: ${{ steps.m.outputs.prebuild }}
       base: ${{ steps.m.outputs.base }}
     steps:
-      # ALL variants build on ghcr.io/ublue-os/bluefin:lts (the developer tools come
-      # from build_files/dx.sh); the tag is resolved to a digest at build time by the
-      # "Resolve base" step below.
+      # ALL variants build on ghcr.io/ublue-os/bluefin-dx:lts; the tag is resolved to a
+      # digest at build time by the "Resolve base" step below.
       #
       # zfs_require=1 makes a failed ZFS build a hard error for variants we
       # EXPECT to have ZFS (stock ENFORCES the original CentOS el10 6.12
@@ -82,7 +81,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           VARIANT: ${{ inputs.variant || 'all' }}
           IMAGE: ghcr.io/${{ github.repository_owner }}/bluefin-dx-custom
-          BASE: ghcr.io/ublue-os/bluefin:lts
+          BASE: ghcr.io/ublue-os/bluefin-dx:lts
         run: |
           set -euo pipefail
           python3 .github/scripts/plan-variants.py | tee -a "$GITHUB_OUTPUT"
@@ -134,7 +133,7 @@ jobs:
         run: bash .github/scripts/install-ccache.sh
       - name: Compile ${{ matrix.parts }}
         env:
-          BASE: ghcr.io/ublue-os/bluefin@${{ needs.plan.outputs.base }}
+          BASE: ghcr.io/ublue-os/bluefin-dx@${{ needs.plan.outputs.base }}
         run: |
           set -euxo pipefail
           mkdir -p prebuilt
@@ -191,7 +190,7 @@ jobs:
         id: basecand
         run: |
           set -euo pipefail
-          repo="ghcr.io/ublue-os/bluefin"
+          repo="ghcr.io/ublue-os/bluefin-dx"
           cands=""
           for tag in lts; do
             ref="${repo}:${tag}"
@@ -239,7 +238,7 @@ jobs:
             echo "base-regression: baseline (base shipped in published :${{ matrix.tag }}) = ${BASELINE}"
             kept=""
             for ref in ${cands}; do
-              # ublue-os/bluefin has no created LABEL; fall back to the image's own date.
+              # ublue-os/bluefin-dx has no created LABEL; fall back to the image's own date.
               # Cut to whole seconds, so that the string comparison below is valid.
               created="$(skopeo inspect --config "docker://${ref}" 2>/dev/null \
                            | jq -r '.config.Labels["org.opencontainers.image.created"] // .created // empty | sub("\\.[0-9]+"; "")')"
@@ -515,8 +514,8 @@ jobs:
                      99-thrustmaster-wheel-perms.rules 99-thrustmaster-uaccess.rules; do
               [ -f "/usr/lib/udev/rules.d/$r" ] || { echo "MISSING udev rule $r"; exit 1; }
             done
-            # dx overlay must be present in EVERY tag (the base is the
-            # plain image; build_files/dx.sh adds the layer).
+            # dx overlay must be present in EVERY tag (it comes with
+            # the -dx base; build_files/dx.sh checks it and adds docker-model-plugin).
             rpm -q code docker-ce libvirt-daemon-kvm cockpit-bridge ublue-os-libvirt-workarounds >/dev/null \
               || { echo "MISSING dx overlay packages"; exit 1; }
             [ -L /etc/systemd/system/sockets.target.wants/docker.socket ] \
@@ -623,7 +622,7 @@ jobs:
           [ "$(wc -l < /tmp/base.txt)" -gt 500 ] || { echo "FATAL: implausible base package list"; exit 1; }
           comm -23 /tmp/base.txt /tmp/image.txt > /tmp/lost.txt
           echo "base packages not in the image:"; sed 's/^/  /' /tmp/lost.txt
-          critical='^(mesa-|llvm-libs$|libdrm|gdm$|gnome-shell$|gnome-session|mutter$|gnome-remote-desktop$|pipewire|wireplumber$|xorg-x11-server-Xwayland$|NetworkManager|firewalld$|openssh-server$|podman$|flatpak$|bootc$|rpm-ostree$|ostree|dracut|systemd|lvm2$|linux-firmware|amd-gpu-firmware$|selinux-policy|polkit$)'
+          critical='^(mesa-|llvm-libs$|libdrm|gdm$|gnome-shell$|gnome-session|mutter$|gnome-remote-desktop$|pipewire|wireplumber$|xorg-x11-server-Xwayland$|NetworkManager|firewalld$|openssh-server$|podman$|docker-ce|code$|libvirt|cockpit|flatpak$|bootc$|rpm-ostree$|ostree|dracut|systemd|lvm2$|linux-firmware|amd-gpu-firmware$|selinux-policy|polkit$)'
           if grep -E "${critical}" /tmp/lost.txt; then
             echo "FATAL: the packages above must not disappear from the image"; exit 1
           fi
