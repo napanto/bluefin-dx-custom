@@ -1,0 +1,204 @@
+Subject: [PATCH 2/2] drm/amd/display: Do not let a lost FPU section poison the per-CPU depth
+
+fpu_recursion_depth is per CPU, which is only correct while the task
+inside DC_FP_START()/DC_FP_END() cannot leave its CPU. Code that sleeps
+inside a section is a bug, but today one such bug has effects that last
+until reboot and are silent:
+
+ - If the task resumes on another CPU, dc_fpu_end() decrements that
+   CPU's depth. The CPU it left stays at 1, the new one goes to -1, and
+   dc_fpu_begin() on either never sees 1 again, so kernel_fpu_begin() is
+   never called there any more. All later display maths on those CPUs
+   runs on the FPU registers of some other task. Only the first
+   occurrence warns (WARN_ON_ONCE).
+
+ - On the CPU left at 1, dc_is_fp_enabled() is true for every task, in
+   or out of a section. DC_RUN_WITH_PREEMPTION_ENABLED() then calls
+   DC_FP_END() for a section that does not exist and DC_FP_START()
+   afterwards, which this time does call kernel_fpu_begin() and is never
+   paired: the caller, for instance a compositor thread in the atomic
+   ioctl creating a stream, goes on with preemption disabled until it
+   next schedules.
+
+ - The scheduler resets the preempt count of a task that scheduled
+   while atomic, so the preempt_enable() calls of dc_fpu_end() and
+   kernel_fpu_end() then underflow it.
+
+Record which task owns the depth of a CPU and trust the depth only for
+that task:
+
+ - dc_is_fp_enabled() and dc_assert_fp_enabled() are true only for the
+   owner.
+
+ - dc_fpu_begin() drops a count that is not the caller's, or that the
+   caller holds while preemptible, and takes the FPU for real.
+
+ - dc_fpu_end() called by a task that is preemptible or does not own
+   the depth of its CPU has lost its section. It no longer touches the
+   depth or the preempt count; it gives up its claim on whatever CPU it
+   was left, so that the next dc_fpu_begin() there starts clean, and
+   runs an empty kernel_fpu_begin()/kernel_fpu_end() pair so that the
+   registers the unprotected code wrote on this CPU are not taken as
+   the valid state of the user task that last loaded them.
+
+Both events are reported with a rate-limited message instead of once
+per boot.
+
+This does not make sleeping in a section safe: between the sleep and
+DC_FP_END() the code still computes without owning the FPU, and a user
+task scheduled on that CPU in that window can still see its registers
+change. It only keeps one such event from breaking every later section
+on two CPUs. The paths that are known to sleep must still be fixed one
+by one.
+
+Nothing changes for a section that does not sleep: one more per-CPU
+read on entry and exit, one write at depth 1 and 0.
+---
+ drivers/gpu/drm/amd/display/amdgpu_dm/dc_fpu.c | 86 ++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 75 insertions(+), 11 deletions(-)
+
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/dc_fpu.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/dc_fpu.c
+@@ -26,7 +26,14 @@
+ 
+ #include "dc_trace.h"
+ 
++#include <linux/atomic.h>
++#include <linux/cpumask.h>
+ #include <linux/fpu.h>
++#include <linux/percpu.h>
++#include <linux/preempt.h>
++#include <linux/printk.h>
++#include <linux/sched.h>
++#include <linux/smp.h>
+ 
+ /**
+  * DOC: DC FPU manipulation overview
+@@ -37,9 +44,31 @@
+  * kernel_fpu_begin/end to better fit our need in the display component. In
+  * summary, in this file, you can find functions related to FPU operation
+  * management.
++ *
++ * The recursion depth is kept per CPU, which is only right while the task
++ * that opened the section cannot leave the CPU. A task that sleeps inside
++ * DC_FP_START()/DC_FP_END() is a bug, and the scheduler reports it, but it
++ * must not leave the bookkeeping wrong for everybody else: a count left
++ * behind on a CPU makes every later dc_fpu_begin() there skip
++ * kernel_fpu_begin(). So the depth is paired with the task that owns it, a
++ * count that belongs to nobody is dropped, and a task that lost its section
++ * only gives up its claim.
+  */
+ 
+ static DEFINE_PER_CPU(int, fpu_recursion_depth);
++static DEFINE_PER_CPU(struct task_struct *, fpu_recursion_owner);
++
++/*
++ * Only the task that opened the section is inside it: a depth left on this
++ * CPU by another task says nothing about the caller. Safe to call with
++ * preemption enabled, since a task that owns a CPU's depth cannot leave that
++ * CPU unless it has already slept inside the section.
++ */
++static bool dc_fpu_owned_by_current(void)
++{
++	return this_cpu_read(fpu_recursion_owner) == current &&
++	       this_cpu_read(fpu_recursion_depth) >= 1;
++}
+ 
+ /**
+  * dc_assert_fp_enabled - Check if FPU protection is enabled
+@@ -51,11 +80,7 @@ static DEFINE_PER_CPU(int, fpu_recursion
+  */
+ inline void dc_assert_fp_enabled(void)
+ {
+-	int depth;
+-
+-	depth = this_cpu_read(fpu_recursion_depth);
+-
+-	ASSERT(depth >= 1);
++	ASSERT(dc_fpu_owned_by_current());
+ }
+ 
+ /**
+@@ -70,11 +95,7 @@ inline void dc_assert_fp_enabled(void)
+  */
+ inline bool dc_is_fp_enabled(void)
+ {
+-	int depth;
+-
+-	depth = this_cpu_read(fpu_recursion_depth);
+-
+-	return (depth >= 1);
++	return dc_fpu_owned_by_current();
+ }
+ 
+ /**
+@@ -92,14 +113,33 @@ inline bool dc_is_fp_enabled(void)
+  */
+ void dc_fpu_begin(const char *function_name, const int line)
+ {
++	bool was_preemptible = preemptible();
+ 	int depth;
+ 
+ 	WARN_ON_ONCE(!in_task());
+ 	preempt_disable();
++
++	/*
++	 * A section can only be nested by the task that opened it, and that
++	 * task is not preemptible while it is open. Any other count found here
++	 * was left by a task that slept inside its section: drop it, so that
++	 * the FPU is really taken below.
++	 */
++	depth = this_cpu_read(fpu_recursion_depth);
++	if (unlikely(depth != 0 &&
++		     (was_preemptible ||
++		      this_cpu_read(fpu_recursion_owner) != current))) {
++		pr_warn_ratelimited("amdgpu: dropped stale DC FPU depth %d on CPU %d at %s:%d\n",
++				    depth, smp_processor_id(), function_name, line);
++		this_cpu_write(fpu_recursion_depth, 0);
++		this_cpu_write(fpu_recursion_owner, NULL);
++	}
++
+ 	depth = this_cpu_inc_return(fpu_recursion_depth);
+ 	if (depth == 1) {
+ 		BUG_ON(!kernel_fpu_available());
+ 		kernel_fpu_begin();
++		this_cpu_write(fpu_recursion_owner, current);
+ 	}
+ 
+ 	TRACE_DCN_FPU(true, function_name, line, depth);
+@@ -117,10 +157,34 @@ void dc_fpu_begin(const char *function_n
+  */
+ void dc_fpu_end(const char *function_name, const int line)
+ {
+-	int depth;
++	int depth, cpu;
++
++	/*
++	 * Inside a section the task is not preemptible and owns the depth of
++	 * this CPU. If either is false it slept after DC_FP_START(): the
++	 * scheduler has reset its preempt count, and the FPU state it had
++	 * taken is gone, maybe with the CPU. There is nothing to undo, and
++	 * decrementing here would corrupt the depth of an unrelated CPU. Give
++	 * up the claim wherever it was left, so that the next dc_fpu_begin()
++	 * there starts clean, and do not let a user task resume on this CPU
++	 * with the registers the unprotected code may have written.
++	 */
++	if (unlikely(preemptible() || !dc_fpu_owned_by_current())) {
++		pr_warn_ratelimited("amdgpu: DC FPU section lost by a sleep, ended at %s:%d\n",
++				    function_name, line);
++		for_each_possible_cpu(cpu)
++			cmpxchg(per_cpu_ptr(&fpu_recursion_owner, cpu),
++				current, NULL);
++		if (kernel_fpu_available()) {
++			kernel_fpu_begin();
++			kernel_fpu_end();
++		}
++		return;
++	}
+ 
+ 	depth = this_cpu_dec_return(fpu_recursion_depth);
+ 	if (depth == 0) {
++		this_cpu_write(fpu_recursion_owner, NULL);
+ 		kernel_fpu_end();
+ 	} else {
+ 		WARN_ON_ONCE(depth < 0);

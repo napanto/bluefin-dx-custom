@@ -182,6 +182,23 @@ for p in "${PATCHDIR}"/0001-*.patch "${PATCHDIR}"/0002-*.patch "${PATCHDIR}"/000
     patch -p1 --fuzz=3 --no-backup-if-mismatch < "${p}" \
         || dsk_giveup "patch_rejected:$(basename "${p}"):${TARV}"
 done
+# --- amdgpu display fix for PREEMPT_RT (independent of the series above) ------
+# On DCN 3.2 (RX 7900) the bandwidth validation frees memory inside the kernel's
+# FPU section. On an RT kernel that free can sleep; the display maths then goes on
+# in registers that belong to user programs, which corrupts them silently (garbled
+# video, GPU hangs). Not fixed upstream as of 7.3.10. See the patch descriptions.
+# Each patch is optional: once upstream has the fix it stops applying, and that must
+# not cost us the submit backend. The status line is greppable in CI; if it says
+# "skipped", check whether upstream fixed it, or boot with amdgpu.dcdebugmask=0x20000.
+for p in "${SCRIPT_DIR}"/patches/amdgpu-dc-fpu-rt/000*.patch; do
+    n="$(basename "${p}")"
+    if patch -p1 --fuzz=0 --dry-run --force < "${p}" >/dev/null; then
+        patch -p1 --fuzz=0 --no-backup-if-mismatch < "${p}"
+        echo "DC_FPU_RT_STATUS kernel=${KVER} patch=${n} result=applied"
+    else
+        echo "DC_FPU_RT_STATUS kernel=${KVER} patch=${n} result=skipped reason=does_not_apply"
+    fi
+done
 # Belt: no stray .rej survived a partial apply.
 if find "${SRC}" -name '*.rej' | grep -q .; then
     echo "reject files present after patching:"; find "${SRC}" -name '*.rej'
@@ -244,6 +261,12 @@ modinfo "${AMKO}" | grep -qiE '^parm:[[:space:]]*submit_kthread' \
     || dsk_giveup "verify_failed:amdgpu_no_submit_kthread_param"
 modinfo "${GSKO}" | grep -qiE '^parm:[[:space:]]*kthread_cpus' \
     || dsk_giveup "verify_failed:gpu-sched_no_kthread_cpus_param"
+# Also true for a prebuilt module, where the patch step above did not run here.
+if grep -qa 'DC FPU section lost by a sleep' "${AMKO}"; then
+    echo "DC_FPU_RT_STATUS kernel=${KVER} module=fixed"
+else
+    echo "DC_FPU_RT_STATUS kernel=${KVER} module=NOT_fixed"
+fi
 grep -q drm_sched_kthread_apply_cpus "${OUT}/gpu-sched.symvers" \
     || dsk_giveup "verify_failed:missing_drm_sched_kthread_apply_cpus_export"
 

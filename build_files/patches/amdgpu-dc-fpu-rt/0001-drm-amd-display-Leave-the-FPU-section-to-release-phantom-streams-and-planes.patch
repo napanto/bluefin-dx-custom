@@ -1,0 +1,113 @@
+Subject: [PATCH 1/2] drm/amd/display: Leave the FPU section to release phantom streams and planes
+
+dcn32_internal_validate_bw() and dcn32_full_validate_bw_helper() run
+between DC_FP_START() and DC_FP_END() and call
+dc_state_release_phantom_streams_and_planes(). Dropping the last
+reference frees the phantom stream (kfree() of a multi-page object) and
+the phantom plane (kvfree(), so sometimes vfree()).
+
+DC_FP_START() disables preemption and calls kernel_fpu_begin(). On
+PREEMPT_RT the page allocator's locks are sleeping locks and
+kernel_fpu_begin() does not disable bottom halves, so vfree() does not
+take its atomic path either. The free then schedules inside the FPU
+section:
+
+  BUG: scheduling while atomic: kworker/u132:20/808852/0x00000003
+  Preemption disabled at:
+   dc_fpu_begin+0x4a/0xe0 [amdgpu]
+  Workqueue: events_unbound commit_work
+  Call Trace:
+   __schedule_bug.cold+0x77/0x84
+   schedule_debug.isra.0+0x112/0x190
+   __schedule+0x77/0x620
+   schedule_rtlock+0x18/0x40
+   rtlock_slowlock_locked+0x165/0x2d0
+   rt_spin_lock+0xf0/0x160
+   free_one_page+0x46/0x1b0
+   dc_state_release_phantom_streams_and_planes+0xe0/0x140 [amdgpu]
+   dcn32_full_validate_bw_helper+0x6e1/0xb80 [amdgpu]
+   dcn32_internal_validate_bw+0x1c7/0x740 [amdgpu]
+   dml1_validate+0xc6/0x350 [amdgpu]
+   dcn32_validate_bandwidth+0xc2/0x200 [amdgpu]
+   update_planes_and_stream_state.part.0+0x397/0xa60 [amdgpu]
+
+The splat is the small part of the damage. While the task sleeps, other
+tasks use the CPU and load their own FPU registers; when it resumes,
+on that CPU or another, it goes on with the display mode maths without
+owning the FPU, and a user task whose registers are still considered
+valid on that CPU returns to user space with them overwritten. If the
+task resumed on another CPU, DC_FP_END() also decrements the wrong
+per-CPU fpu_recursion_depth: the CPU it left stays at 1 and the one it
+ends on drops to -1, as the warnings that follow the splat show:
+
+  WARNING: ../display/amdgpu_dm/dc_fpu.c:58 at dc_assert_fp_enabled+0x14/0x20 [amdgpu], CPU#12
+  WARNING: ../display/amdgpu_dm/dc_fpu.c:126 at dc_fpu_end+0xc4/0xd0 [amdgpu], CPU#12
+
+From then on dc_fpu_begin() never sees a depth of 1 on those two CPUs
+and skips kernel_fpu_begin() there, so every later validation on them
+computes on the registers of whoever used the FPU last, including the
+calling task's own when it is a user task in an ioctl.
+
+The allocations on the same path already leave the section through
+DC_RUN_WITH_PREEMPTION_ENABLED() (the phantom plane in
+dcn32_enable_phantom_plane(), the stream in
+dc_create_stream_for_sink()); the releases were missed. That macro
+cannot be used in dcn32_fpu.c, which is an FPU compilation unit, so do
+it where the reference is dropped, in dc_state_release_phantom_stream()
+and dc_state_release_phantom_plane(). This covers both DCN32 call sites
+and the DML2 callers that reach the same helpers through the
+svp_pstate callbacks.
+
+Leaving the section there is safe. Both helpers have already removed
+the object from the state's phantom arrays, so the state is consistent
+while the task is preemptible, and it is the private state being
+validated. They are ordinary function calls made from the FPU code, so
+the caller holds no floating point value in a register across them on
+x86, where every vector register is caller-saved, and kernel_fpu_begin()
+restores the default MXCSR on the way back in. Architectures with
+callee-saved FP registers have the same exposure as with the existing
+allocation sites on this path, no more.
+
+Outside an FPU section the macro runs the call unchanged, and so it
+does when CONFIG_DRM_AMD_DC_FP is not set.
+---
+ drivers/gpu/drm/amd/display/dc/core/dc_state.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+--- a/drivers/gpu/drm/amd/display/dc/core/dc_state.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc_state.c
+@@ -40,6 +40,10 @@
+ #include "dml2_0/dml2_internal_types.h"
+ #endif
+ 
++#if !defined(DC_RUN_WITH_PREEMPTION_ENABLED)
++#define DC_RUN_WITH_PREEMPTION_ENABLED(code) code
++#endif // !DC_RUN_WITH_PREEMPTION_ENABLED
++
+ #define DC_LOGGER \
+ 	dc->ctx->logger
+ #define DC_LOGGER_INIT(logger)
+@@ -822,7 +826,12 @@ void dc_state_release_phantom_stream(con
+ 		return;
+ 	}
+ 
+-	dc_stream_release(phantom_stream);
++	/*
++	 * Dropping the last reference frees the stream, and freeing may sleep
++	 * (on PREEMPT_RT it takes sleeping locks). Bandwidth validation gets
++	 * here from inside a DC_FP_START() section, so leave it for the free.
++	 */
++	DC_RUN_WITH_PREEMPTION_ENABLED(dc_stream_release(phantom_stream));
+ }
+ 
+ struct dc_plane_state *dc_state_create_phantom_plane(const struct dc *dc,
+@@ -858,7 +867,8 @@ void dc_state_release_phantom_plane(cons
+ 		return;
+ 	}
+ 
+-	dc_plane_state_release(phantom_plane);
++	/* May free and sleep, see dc_state_release_phantom_stream(). */
++	DC_RUN_WITH_PREEMPTION_ENABLED(dc_plane_state_release(phantom_plane));
+ }
+ 
+ /* add phantom streams to context and generate correct meta inside dc_state */
