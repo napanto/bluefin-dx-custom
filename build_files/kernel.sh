@@ -535,9 +535,11 @@ EOF
     # DERIVE the python minor from perf's own ELF NEEDED so it tracks whatever the
     # current Fedora ships (3.14, 3.15, ...) instead of hardcoding it. The
     # remaining dep, the Fedora libLLVM symbol set, is swapped in kernel_post.sh.
+    # Since 7.4 perf does not link libpython at all. "No match" is therefore fine:
+    # without `|| true`, pipefail ended the script here without any message.
     local PYSO PYPKG
     PYSO="$(rpm -qp --requires "./perf-${VKVER}.${ARCH}.rpm" 2>/dev/null \
-            | grep -oE 'libpython3\.[0-9]+\.so' | head -1)"
+            | grep -oE 'libpython3\.[0-9]+\.so' | head -1 || true)"
     if [ -n "${PYSO}" ]; then
         # libpython3.14.so -> python3.14-libs
         PYPKG="python$(printf '%s' "${PYSO}" | grep -oE '3\.[0-9]+')-libs"
