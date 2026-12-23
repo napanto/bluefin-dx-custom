@@ -76,8 +76,7 @@ does when CONFIG_DRM_AMD_DC_FP is not set.
 
 --- a/drivers/gpu/drm/amd/display/dc/core/dc_state.c
 +++ b/drivers/gpu/drm/amd/display/dc/core/dc_state.c
-@@ -40,6 +40,10 @@
- #include "dml2_0/dml2_internal_types.h"
+@@ -41,4 +41,8 @@
  #endif
  
 +#if !defined(DC_RUN_WITH_PREEMPTION_ENABLED)
@@ -86,7 +85,6 @@ does when CONFIG_DRM_AMD_DC_FP is not set.
 +
  #define DC_LOGGER \
  	dc->ctx->logger
- #define DC_LOGGER_INIT(logger)
 @@ -822,7 +826,12 @@ void dc_state_release_phantom_stream(con
  		return;
  	}
