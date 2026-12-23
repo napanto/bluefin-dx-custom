@@ -143,9 +143,14 @@ echo "MESA $(rpm -q mesa-dri-drivers mesa-vulkan-drivers llvm-libs | tr '\n' ' '
 # then dies with "cannot open display". 35 kB, no interesting dependencies, and
 # it is the difference between `ssh -Y workstation <x11-app>` working and not.
 # (Wayland clients take the waypipe path instead -- STEP 2h in the Containerfile.)
+#
+# git-email ships `git send-email`, which the base's git leaves out: it is a
+# separate package on el<N>. It is how patches go to the kernel mailing lists, and
+# it requires the exact version of git, so it has to come from the same repos.
 dnf -y install --setopt=install_weak_deps=False \
     fuse \
     freerdp \
+    git-email \
     xorg-x11-xauth \
     pam-u2f \
     linuxconsoletools \
@@ -183,6 +188,13 @@ command -v xauth >/dev/null \
     || { echo "FATAL: xauth not on PATH after installing xorg-x11-xauth"; exit 1; }
 [ -x /usr/bin/xauth ] \
     || { echo "FATAL: /usr/bin/xauth missing -- sshd's default XAuthLocation points there, X11 forwarding would fail per session"; exit 1; }
+
+# git finds send-email in its own exec path; without the two Perl modules it only
+# fails when it logs in to the mail server.
+[ -x "$(git --exec-path)/git-send-email" ] \
+    || { echo "FATAL: git send-email missing after installing git-email"; exit 1; }
+perl -MNet::SMTP::SSL -MAuthen::SASL -e 1 \
+    || { echo "FATAL: git send-email lacks the Perl modules for SMTP over TLS with a login"; exit 1; }
 
 # The NATIVE Wayland client is the whole point of adding freerdp on this desktop
 # -- fail loudly rather than silently shipping an X11-only RDP client if a future

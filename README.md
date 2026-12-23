@@ -181,7 +181,8 @@ The additions are kernel-independent and applied to **all five** variants:
   `pcsc-lite-acsccid` (from COPR `acshk/acsccid`, enabled only during install
   then disabled), `pam-u2f`, `linuxconsoletools`, a profiling/observability
   suite (`sysprof bpftrace bcc bcc-tools trace-cmd numactl sysstat iproute
-  util-linux`), `wireshark`, and `xorg-x11-xauth`. `perf` is **not** here —
+  util-linux`), `wireshark`, `git-email` (for `git send-email`), and
+  `xorg-x11-xauth`. `perf` is **not** here —
   `kernel.sh` owns it so it matches the kernel.
   `xorg-x11-xauth` is what makes **`ssh -X/-Y` into this host** work: the base
   turns `X11Forwarding` **on** in `sshd_config` but ships no `xauth`, and sshd
