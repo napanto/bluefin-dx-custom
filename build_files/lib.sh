@@ -251,6 +251,46 @@ write_fedora_repo() {
       > "/etc/yum.repos.d/_${tag}.repo"
 }
 
+# Install a -devel package at exactly the version of a package the base has LOCKED.
+#
+# Bluefin builds from a CentOS compose, which can be days ahead of the public
+# mirrors, and versionlocks some of what it takes from there (gnutls). The mirrors'
+# gnutls-devel then wants an older gnutls, which the lock filters out, and every
+# builddep that needs it fails (seen 2026-12-22: base -8, mirrors -7). It would fail
+# the same way with the mirrors ahead of the base. So ask for the exact version: from
+# the enabled repos if they have it, else from the newest compose that does. Composes
+# are signed like the mirrors and stay up for about two weeks.
+#
+# Usage: install_locked_devel <locked package> <devel package>
+install_locked_devel() {
+    local pkg="$1" devel="$2" a vr top c url
+    local key=/etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial-SHA256
+    a="$(arch)"
+    vr="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "${pkg}")" \
+        || { echo "FATAL: ${pkg} is not installed" >&2; return 1; }
+    if [ -n "$(dnf -q repoquery "${devel}-${vr}.${a}" 2>/dev/null)" ]; then
+        dnf -y install --setopt=install_weak_deps=False "${devel}-${vr}.${a}"
+        return
+    fi
+    top="https://composes.stream.centos.org/stream-$(el_version)/production"
+    for c in $(curl -fsSL --retry 3 "${top}/" \
+               | grep -oE 'CentOS-Stream-[0-9]+-[0-9]{8}\.[0-9]+' | sort -Vu | tac); do
+        url="${top}/${c}/compose"
+        curl -fsSIL --retry 2 -o /dev/null \
+            "${url}/AppStream/${a}/os/Packages/${devel}-${vr}.${a}.rpm" 2>/dev/null || continue
+        echo "${devel}-${vr}: not in the enabled repos, taking it from ${c}"
+        dnf -y install --setopt=install_weak_deps=False \
+            --repofrompath="compose-baseos,${url}/BaseOS/${a}/os/" \
+            --repofrompath="compose-appstream,${url}/AppStream/${a}/os/" \
+            --setopt=compose-baseos.gpgcheck=1 --setopt="compose-baseos.gpgkey=file://${key}" \
+            --setopt=compose-appstream.gpgcheck=1 --setopt="compose-appstream.gpgkey=file://${key}" \
+            "${devel}-${vr}.${a}"
+        return
+    done
+    echo "FATAL: ${devel}-${vr}, matching the base's ${pkg}, is neither in the repos nor in a compose" >&2
+    return 1
+}
+
 # Download the newest fc<rel> build of each package into a directory, from Koji.
 #
 # The repos only tell us WHICH build is current; the file comes from Koji, because

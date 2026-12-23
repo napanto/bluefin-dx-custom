@@ -174,6 +174,9 @@ fi
 rpm -q --whatprovides 'pkgconfig(fdk-aac)' >/dev/null 2>&1 \
     || echo "NOTE: pkgconfig(fdk-aac) not satisfied yet; letting builddep resolve it"
 
+# The base locks gnutls, so its -devel must have the same version (see lib.sh).
+install_locked_devel gnutls gnutls-devel
+
 dnf -y builddep --setopt=install_weak_deps=False "${SRPM}"
 
 # --- unpack, patch, repack --------------------------------------------------
