@@ -190,15 +190,23 @@ done
 # Each patch is optional: once upstream has the fix it stops applying, and that must
 # not cost us the submit backend. The status line is greppable in CI; if it says
 # "skipped", check whether upstream fixed it, or boot with amdgpu.dcdebugmask=0x20000.
-for p in "${SCRIPT_DIR}"/patches/amdgpu-dc-fpu-rt/000*.patch; do
-    n="$(basename "${p}")"
-    if patch -p1 --fuzz=0 --dry-run --force < "${p}" >/dev/null; then
-        patch -p1 --fuzz=0 --no-backup-if-mismatch < "${p}"
-        echo "DC_FPU_RT_STATUS kernel=${KVER} patch=${n} result=applied"
-    else
-        echo "DC_FPU_RT_STATUS kernel=${KVER} patch=${n} result=skipped reason=does_not_apply"
-    fi
-done
+apply_optional() {  # <status tag> <directory under patches/>
+    local p n
+    for p in "${SCRIPT_DIR}/patches/$2"/000*.patch; do
+        n="$(basename "${p}")"
+        if patch -p1 --fuzz=0 --dry-run --force < "${p}" >/dev/null; then
+            patch -p1 --fuzz=0 --no-backup-if-mismatch < "${p}"
+            echo "$1 kernel=${KVER} patch=${n} result=applied"
+        else
+            echo "$1 kernel=${KVER} patch=${n} result=skipped reason=does_not_apply"
+        fi
+    done
+}
+apply_optional DC_FPU_RT_STATUS amdgpu-dc-fpu-rt
+# --- amdgpu: video encoding from high priority contexts (optional as well) ----
+# On VCN 4.0 (RX 7900) every encode submission of a HIGH priority context is
+# refused with EINVAL. Not fixed upstream as of 7.4. See the patch description.
+apply_optional VCN_PRIO_STATUS amdgpu-vcn-prio
 # Belt: no stray .rej survived a partial apply.
 if find "${SRC}" -name '*.rej' | grep -q .; then
     echo "reject files present after patching:"; find "${SRC}" -name '*.rej'

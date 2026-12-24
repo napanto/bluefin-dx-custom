@@ -1,0 +1,25 @@
+Subject: [PATCH] drm/amdgpu: Let HIGH priority contexts use the VCN unified rings
+
+VCN 4.0.0, 4.0.5 and 5.0.0 register their unified rings at
+AMDGPU_RING_PRIO_0. For a HIGH or VERY_HIGH context
+amdgpu_ctx_get_hw_prio() picks AMDGPU_RING_PRIO_1 or _2 for
+AMDGPU_HW_IP_VCN_ENC, finds no scheduler there and falls back to
+AMDGPU_RING_PRIO_DEFAULT, which is 1 and just as empty. The entity is
+then refused with -EINVAL, and so is every command submission to the
+video encoder.
+
+Fall back to the lowest level when the default one has no ring.
+
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
+@@ -163,6 +163,10 @@
+ 	if (adev->gpu_sched[hw_ip][hw_prio].num_scheds == 0)
+ 		hw_prio = AMDGPU_RING_PRIO_DEFAULT;
+ 
++	/* The VCN unified rings are only registered at the lowest level. */
++	if (adev->gpu_sched[hw_ip][hw_prio].num_scheds == 0)
++		hw_prio = AMDGPU_RING_PRIO_0;
++
+ 	return hw_prio;
+ }
+ 
